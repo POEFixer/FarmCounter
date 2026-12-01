@@ -257,6 +257,7 @@ struct StatisticsView::State {
     size_t allCount = 0;
     Selection selected;
     Request pending, apply;
+    int revealQuestion = 0;   // frames left to scroll a new question into view (Confirm)
     std::vector<Stats::LootTotal> lootTotals, detailLoot;
 
     void SyncStructure(const SettingsDeps& d) {
@@ -357,15 +358,37 @@ struct StatisticsView::State {
             ImGui::PopStyleColor();
         } else if (!d.tracker->DbOpen()) ImGui::TextColored(FcTheme::kLoss, "%s", Tr("stats_storage_unavailable"));
         if (!error.empty()) { ImGui::TextWrapped("%s", Tr(error.c_str())); if (ImGui::SmallButton(TrId("stats_dismiss"))) error.clear(); }
-        if (pending.action != Action::None) {
-            const std::string question = pending.action == Action::DeleteSession
-                ? TrF("stats_confirm_delete_session", { { "id", std::to_string(pending.session) } })
-                : std::string(Tr(pending.description));
-            ImGui::TextColored(FcTheme::kLoss, "%s", question.c_str());
-            if (ImGui::Button(TrId("stats_confirm"))) { apply = pending; pending = {}; }
-            ImGui::SameLine(); if (ImGui::Button(TrId("stats_cancel"))) pending = {};
-        }
         ImGui::Separator();
+    }
+    // A delete question is asked where its button is (Confirm): under the run's summary line,
+    // or in the sidebar's history block. It used to be one line at the top of the tab, far from
+    // the sidebar's buttons, so a click there seemed to do nothing.
+    std::string Question(const Request& request) const {
+        return request.action == Action::DeleteSession
+            ? TrF("stats_confirm_delete_session", { { "id", std::to_string(request.session) } })
+            : std::string(Tr(request.description));
+    }
+    void Ask(const Request& request) { pending = request; revealQuestion = 2; }
+    // stacked: full-width buttons one under the other (the narrow sidebar); else side by side.
+    void Confirm(bool stacked) {
+        const std::string question = Question(pending);
+        ImGui::PushStyleColor(ImGuiCol_Text, FcTheme::kLoss); ImGui::TextWrapped("%s", question.c_str()); ImGui::PopStyleColor();
+        const ImVec2 size(stacked ? ImGui::GetContentRegionAvail().x : 0.f, 0.f);
+        if (ImGui::Button(TrId("stats_confirm"), size)) { apply = pending; pending = {}; }
+        if (!stacked) ImGui::SameLine();
+        if (ImGui::Button(TrId("stats_cancel"), size)) pending = {};
+        // A new question is scrolled into view: its pane can end right under the button that
+        // asked (a small window, a large font), and an unseen question reads as a dead button.
+        // Two frames, as the sidebar's footer takes the question's room from the next one.
+        if (revealQuestion > 0) {
+            --revealQuestion;
+            const float visibleBottom = ImGui::GetWindowPos().y + ImGui::GetWindowHeight() - ImGui::GetStyle().WindowPadding.y;
+            if (ImGui::GetItemRectMax().y > visibleBottom) ImGui::SetScrollHereY(1.f);
+        }
+    }
+    // The same run: by its database id, or (not saved yet) by its place in an unchanged history.
+    static bool SameRun(const Selection& a, const Selection& b) {
+        return a.id > 0 ? a.id == b.id : (b.id == 0 && a.index == b.index && a.structure == b.structure);
     }
     std::string CategoryName(const SettingsDeps& d, const Stats::Category& item) const {
         return CategoryText(d, item.key);
@@ -384,6 +407,10 @@ struct StatisticsView::State {
         ImGui::SetNextItemWidth(-1);
         if (FcText::KeyCombo("##StatsCategoryOrder", categoryOrder, kOrderKeys, 4)) categoryDirty = true;
         Tip(Tr("stats_order_tip"));
+        // A history question stays only while what it asks about is still on screen.
+        if (pending.action == Action::DeleteSession && (sessionMode != 2 || pending.session != archivedSession)) pending = {};
+        if (pending.action == Action::DeleteArchived && !hasArchived) pending = {};
+        const bool historyQuestion = pending.action == Action::DeleteSession || pending.action == Action::DeleteArchived;
         const float actionWidth = ImGui::GetContentRegionAvail().x;
         const float textWidth = (std::max)(1.f, actionWidth - 2 * ImGui::GetStyle().FramePadding.x);
         const std::string deleteAll = WrapControlText(Tr("stats_delete_all_archived"), textWidth);
@@ -393,6 +420,10 @@ struct StatisticsView::State {
             5 * ImGui::GetStyle().ItemSpacing.y + 8;
         if (sessionMode == 2) footerHeight += ImGui::CalcTextSize(deleteSession.c_str()).y +
             2 * ImGui::GetStyle().FramePadding.y + ImGui::GetStyle().ItemSpacing.y;
+        if (!hasArchived) footerHeight += ImGui::CalcTextSize(Tr("stats_no_archive_note"), nullptr, false, actionWidth).y +
+            ImGui::GetStyle().ItemSpacing.y;
+        if (historyQuestion) footerHeight += ImGui::CalcTextSize(Question(pending).c_str(), nullptr, false, actionWidth).y +
+            2 * ImGui::GetFrameHeight() + 3 * ImGui::GetStyle().ItemSpacing.y;
         const float listHeight = (std::max)(80.f, ImGui::GetContentRegionAvail().y - footerHeight);
         if (ImGui::BeginChild("##StatsCategories", ImVec2(0, listHeight), ImGuiChildFlags_AlwaysUseWindowPadding)) {
             CategoryRow(std::string(Tr("stats_all_map_types")) + "###StatsCategory:all",
@@ -433,13 +464,21 @@ struct StatisticsView::State {
         ImGui::TextWrapped("%s", Tr("stats_manage_history")); ImGui::PopStyleColor();
         if (sessionMode == 2) {
             if (ImGui::Button((deleteSession + "###StatsDeleteSession").c_str(), ImVec2(actionWidth, 0)))
-                pending = {Action::DeleteSession, {}, archivedSession, nullptr};   // its question carries the number
+                Ask({Action::DeleteSession, {}, archivedSession, nullptr});   // its question carries the number
             Tip(Tr("stats_delete_session_tip"));
         }
         ImGui::BeginDisabled(!hasArchived);
         if (ImGui::Button((deleteAll + "###StatsDeleteArchived").c_str(), ImVec2(actionWidth, 0)))
-            pending = {Action::DeleteArchived, {}, -1, Key("stats_confirm_delete_archived")};
+            Ask({Action::DeleteArchived, {}, -1, Key("stats_confirm_delete_archived")});
         ImGui::EndDisabled();
+        // The archive holds only the runs of sessions "New session" closed: with none yet the
+        // button is off, and says why (a user read the grey button as broken, 2026-12-01).
+        Tip(hasArchived ? Tr("stats_delete_all_archived_tip") : Tr("stats_no_archive_tip"));
+        if (!hasArchived) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextWrapped("%s", Tr("stats_no_archive_note")); ImGui::PopStyleColor();
+        }
+        if (historyQuestion) Confirm(true);
     }
     void Overview(const SettingsDeps& d) {
         const auto title = category.empty() ? std::string(Tr("stats_all_map_types")) : CategoryText(d, category);
@@ -662,11 +701,16 @@ struct StatisticsView::State {
             ImGui::SameLine(0, 4); ImGui::TextDisabled("%s", endDate.c_str()); separator();
             ImGui::BeginDisabled(active);
             if (ImGui::SmallButton(TrId("stats_delete_run")))
-                pending = {Action::DeleteRun, selected, -1, Key("stats_confirm_delete_run")};
+                Ask({Action::DeleteRun, selected, -1, Key("stats_confirm_delete_run")});
             ImGui::EndDisabled();
         }
         EndMetricLine(summaryVisible);
         if (active) Tip(Tr("stats_active_run_tip"));
+        // The run's question sits under its summary line; another run selected drops it.
+        if (pending.action == Action::DeleteRun) {
+            if (SameRun(pending.run, selected)) Confirm(false);
+            else pending = {};
+        }
         if (ImGui::BeginTabBar("##StatsDetails")) {
             if (ImGui::BeginTabItem(TrId("stats_tab_run_loot"))) {
                 if (detailGeneration != generation) { detailLoot = Stats::AggregateLoot(runs, {selected.index}, currency); detailGeneration = generation; }

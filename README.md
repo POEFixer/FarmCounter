@@ -1,6 +1,6 @@
 # FarmCounter
 
-Current version: 1.0.5
+Current version: 1.0.6
 
 Requires POE2Fixer 366 or newer.
 
@@ -27,8 +27,12 @@ New session archives current records and starts a fresh counting segment on
 the current map. It does not require leaving that map or erase older sessions.
 A reset in town/hideout starts recording on the next map. The reset uses the
 latest validated inventory boundary, so existing inventory is not counted again.
-XP/hour reset remains separate. Deleting history requires inline confirmation;
-the active or suspended run cannot be deleted while it is resumable.
+XP/hour reset remains separate. Deleting history asks for confirmation right where
+it was asked: on the run's line under Run details for Delete run, under the buttons in the
+sidebar for a session or the whole archive. The archive holds only the runs of
+sessions closed with New session: Delete all archived stays off until there are
+some, and says so. The active or suspended run cannot be deleted while it is
+resumable.
 
 The overlay's repeat-arrow icon marks the count of recorded runs in that map category
 across saved sessions, including the current run. Returning through hideout

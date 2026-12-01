@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.6
+
+- Statistics: "Delete all archived" says why it is off while nothing is archived yet (the archive holds only the runs of sessions closed with "New session"): a note under the button and a tip on it. With an archive, its tip says what it deletes.
+- Statistics: the question that confirms a delete appears where it was asked, on the run's line under "Run details" for "Delete run" and under the buttons in the sidebar for a session or the whole archive, instead of one line at the top of the tab that was easy to miss.
+- Choosing another run drops a delete question about the previous one.
+
 ## 1.0.5
 
 - Knows the zones added by game update 0.5.5f: its zone list follows the game's.
