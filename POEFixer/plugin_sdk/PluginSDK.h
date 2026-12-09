@@ -1339,6 +1339,14 @@ inline bool IsGuildStashInventory(const Inventory& inv) {
     return IsGuildStashInventoryId(inv.InventoryId);
 }
 
+// The player's own merchant-shop tabs (PSDK_INVENTORY_ID_MERCHANT_TAB_FIRST + k, see
+// PluginAbi.h): reachable by id only, never in GetAll(); every tab is named "MerchantTab".
+// Never treat one as a stash: a Ctrl+click takes a listed item out of the shop.
+inline bool IsMerchantTabInventoryId(int inventoryId) {
+    return inventoryId >= PSDK_INVENTORY_ID_MERCHANT_TAB_FIRST &&
+           inventoryId < PSDK_INVENTORY_ID_MERCHANT_TAB_FIRST + PSDK_INVENTORY_ID_MERCHANT_TAB_COUNT;
+}
+
 // Per-entity component addresses (0 = absent). Pass a non-zero member to the
 // matching ComponentsService::Read* call; HasX() are convenience checks.
 struct ComponentAddresses {
@@ -2207,6 +2215,117 @@ struct ItemBaseStats {
     int Armour = 0, Evasion = 0, EnergyShield = 0, Ward = 0;
 };
 
+// One item's shop listing (InventoryService::ReadItemListing): its note, the price in it and its
+// lock state. Supported == false on a host older than this call. Status: 1 read; -1 unreadable
+// (no item at the address, a value the host does not trust, a note that kept growing while it
+// was asked for again; also the value on an older host);
+// -2 the host cannot read game memory now: ask again later. The other fields are filled only
+// with Status 1.
+struct ItemListing {
+    bool        Supported = false;
+    int         Status = -1;
+    bool        HasNote = false;        // the item carries a note
+    bool        HasPrice = false;       // the note holds a price: Amount and Currency are set
+    bool        Locked = false;         // the game shows the padlock; the game decides whether
+                                        // repricing or removing is allowed
+    bool        EditGrace = false;      // the short grace after a price change, before the lock
+    bool        Secured = false;        // the game marks the listing as secured by a buyer (the
+                                        // item tooltip's line)
+    bool        CannotRemove = false;   // the game marks the listing as one the seller cannot take
+                                        // out now
+    int64_t     LockUntilUnix = 0;      // when the lock ends, unix seconds; 0 = none. An estimate:
+                                        // the server lifts the lock, sometimes earlier; Locked with
+                                        // an end in the past means that update has not arrived yet
+    double      Amount = 0.0;           // the price (> 0, not always whole), with HasPrice
+    int         PriceKind = PSDK_LISTING_PRICE_NONE;   // the note's leading word (PSDK_LISTING_PRICE_*)
+    std::string Currency;               // the currency code as the note wrote it, e.g. "divine"
+    std::string Note;                   // the whole note, UTF-8
+};
+
+// One skill an item grants (InventoryService::ReadItemGrantedSkills).
+struct GrantedSkill {
+    uintptr_t   GemEntity = 0;   // the gem's entity; changes whenever the game re-sends the item
+    int         Index = 0;       // position in the item's list (0-based)
+    int         Level = -1;      // the gem's level (1-40); -1 when unreadable
+    std::string Path;            // the gem's metadata path; compare case-insensitively
+    std::string Name;            // the gem's name in the game's language (usually the skill's), UTF-8
+
+    static GrantedSkill FromAbi(const GrantedSkillAbi& a) {
+        GrantedSkill s;
+        s.GemEntity = a.gem_entity;
+        s.Index     = a.index;
+        s.Level     = a.level;
+        s.Path      = a.path ? a.path : "";
+        s.Name      = a.name ? a.name : "";
+        return s;
+    }
+};
+
+// The skills an item grants. Supported == false on a host older than this call. Status: n >= 0
+// skills (Skills holds them, in the item's order; 0 = the item grants none); -1 unreadable (also
+// the value on an older host); -2 the host cannot read game memory now: ask again later.
+struct GrantedSkillList {
+    bool Supported = false;
+    int  Status = -1;
+    std::vector<GrantedSkill> Skills;
+};
+
+// One offer of the Well of Souls window (InventoryService::ReadUnveilOptions). Key an offer by
+// Index (and Hash32), never by an address.
+struct UnveilOption {
+    int         Index = -1;          // the game's option number, 0-based, in display order
+    bool        Selected = false;    // the offer the player clicked (Confirm not pressed yet)
+    int         GenerationType = 0;  // 1 prefix, 2 suffix or 3 (Mods.dat GenerationType 3); a mod
+                                     // of any other type makes the whole call -1
+    int         Level = 0;           // Mods.dat Level of the row
+    uint32_t    Hash32 = 0;          // Mods.dat HASH32
+    int         Tier = 0;            // 1 = best for the slot item's class (the number the game's
+                                     // advanced tooltip shows); 0 = no tier known
+    int         TierCount = 0;       // tiers of this mod for that class; 0 when Tier is 0
+    std::vector<int32_t> Values;     // the rolled raw stat values in the mod's stat order (as
+                                     // ReadItemMods gives an item's mods)
+    uintptr_t   ItemEntity = 0;      // the item in the slot (the inventory named "Unveiling1");
+                                     // 0 when unreadable
+    std::string Id;                  // Mods.dat Id
+    std::string AffixName;           // the affix name in the game's language, UTF-8
+
+    // Reads a field only when the host's struct holds it whole (its size_bytes): the fields past
+    // an older host's struct keep their defaults.
+    static UnveilOption FromAbi(const UnveilOptionAbi& a) {
+        UnveilOption o;
+        const size_t hostBytes = a.size_bytes;
+        if (hostBytes >= offsetof(UnveilOptionAbi, index) + sizeof(a.index)) o.Index = a.index;
+        if (hostBytes >= offsetof(UnveilOptionAbi, selected) + sizeof(a.selected)) o.Selected = a.selected != 0;
+        if (hostBytes >= offsetof(UnveilOptionAbi, generation_type) + sizeof(a.generation_type))
+            o.GenerationType = a.generation_type;
+        if (hostBytes >= offsetof(UnveilOptionAbi, level) + sizeof(a.level)) o.Level = a.level;
+        if (hostBytes >= offsetof(UnveilOptionAbi, hash32) + sizeof(a.hash32)) o.Hash32 = a.hash32;
+        if (hostBytes >= offsetof(UnveilOptionAbi, tier) + sizeof(a.tier)) o.Tier = a.tier;
+        if (hostBytes >= offsetof(UnveilOptionAbi, tier_count) + sizeof(a.tier_count)) o.TierCount = a.tier_count;
+        if (hostBytes >= offsetof(UnveilOptionAbi, value_count) + sizeof(a.value_count) &&
+            hostBytes >= offsetof(UnveilOptionAbi, values) + sizeof(a.values)) {
+            constexpr int32_t kMaxValues = static_cast<int32_t>(sizeof(UnveilOptionAbi::values) / sizeof(int32_t));
+            const int32_t n = a.value_count < 0 ? 0 : (a.value_count > kMaxValues ? kMaxValues : a.value_count);
+            o.Values.assign(a.values, a.values + n);
+        }
+        if (hostBytes >= offsetof(UnveilOptionAbi, item_entity) + sizeof(a.item_entity)) o.ItemEntity = a.item_entity;
+        if (hostBytes >= offsetof(UnveilOptionAbi, id) + sizeof(a.id) && a.id) o.Id = a.id;
+        if (hostBytes >= offsetof(UnveilOptionAbi, affix_name) + sizeof(a.affix_name) && a.affix_name)
+            o.AffixName = a.affix_name;
+        return o;
+    }
+};
+
+// The offers the Well of Souls window shows. Supported == false on a host older than this call.
+// Status: n >= 0 offers (Options holds them, in the game's option order; 0 = none on screen: the
+// window closed, or not revealed yet); -1 unreadable (also the value on an older host); -2 the
+// host cannot read game memory now: ask again later.
+struct UnveilOptionList {
+    bool Supported = false;
+    int  Status = -1;
+    std::vector<UnveilOption> Options;
+};
+
 class InventoryService {
     const InventoryServiceAbi* m_abi = nullptr;
     const HostAbi*          m_host = nullptr;
@@ -2218,6 +2337,16 @@ public:
 
     void Scan(int inventoryId) const {
         if (m_abi && m_abi->scan) m_abi->scan(inventoryId);
+    }
+
+    // THE way to refresh the merchant-shop tabs: call it every 250-1000 ms while you read them.
+    // Scan(PSDK_INVENTORY_ID_MERCHANT_TAB_FIRST) tells the host a plugin wants the merchant tabs,
+    // then Scan(-1) reads every loaded tab. A Scan(id) of one merchant id reads only that tab, and
+    // the other tabs drop out within 5 s; two scans in the same frame replace each other (the
+    // host keeps one pending scan request).
+    void ScanMerchantTabs() const {
+        Scan(PSDK_INVENTORY_ID_MERCHANT_TAB_FIRST);
+        Scan(-1);
     }
 
     InventorySnapshot ReadSnapshot(int inventoryId) const {
@@ -2464,6 +2593,128 @@ public:
         for (int32_t i = 0; i < n; ++i)
             out.emplace_back(buf[2 * i], buf[2 * i + 1]);
         return out;
+    }
+
+    // ---- Optional tail (desktop 395+): an item's shop listing and the skills it grants.
+    // Routed through m_host (HostAbi tail), never m_abi (InventoryServiceAbi is frozen), and each
+    // pointer is read only when the host's HostAbi covers it; Has*() say so up front. `item` is an
+    // item's Address from a scan of the last second: the game replaces a listed item's entity
+    // whenever its listing changes, so key a listing by inventory id + SlotX/SlotY + Path, never
+    // by Address, and never keep an Address. Each call reads the game anew (nothing is cached).
+
+    bool HasItemListing() const {
+        return m_host && m_host->size_bytes >= offsetof(HostAbi, read_item_listing) + sizeof(m_host->read_item_listing) &&
+               m_host->read_item_listing;
+    }
+
+    // The item's listing (see ItemListing): its note, the price in it and its lock state.
+    ItemListing ReadItemListing(uintptr_t item) const {
+        ItemListing result;
+        if (!HasItemListing()) return result;
+        result.Supported = true;
+        ItemListingAbi abi{};
+        abi.size_bytes = static_cast<uint32_t>(sizeof(ItemListingAbi));
+        char buf[1024];
+        buf[0] = '\0';
+        result.Status = m_host->read_item_listing(item, &abi, buf, static_cast<int32_t>(sizeof(buf)));
+        if (result.Status != 1) return result;
+        std::string note;
+        if (abi.note_bytes >= static_cast<int32_t>(sizeof(buf))) {
+            // The note did not fit: ask again, each time with its latest reported size (the
+            // listing may change in between), at most kNoteAsks times, and take every field from
+            // the last answer. A note that still does not fit is never handed on cut: -1.
+            constexpr int kNoteAsks = 3;
+            std::vector<char> big;
+            for (int ask = 0; ask < kNoteAsks; ++ask) {
+                big.assign(static_cast<size_t>(abi.note_bytes) + 1, '\0');
+                abi = ItemListingAbi{};
+                abi.size_bytes = static_cast<uint32_t>(sizeof(ItemListingAbi));
+                result.Status = m_host->read_item_listing(item, &abi, big.data(), static_cast<int32_t>(big.size()));
+                if (result.Status != 1) return result;
+                if (abi.note_bytes < static_cast<int32_t>(big.size())) break;
+            }
+            if (abi.note_bytes >= static_cast<int32_t>(big.size())) {
+                result.Status = -1;   // still growing after the last ask
+                return result;
+            }
+            note = TextBeforeNul(big.data(), big.size());
+        } else {
+            note = TextBeforeNul(buf, sizeof(buf));
+        }
+        abi.currency[sizeof(abi.currency) - 1] = '\0';
+        result.HasNote       = (abi.flags & PSDK_LISTING_HAS_NOTE) != 0;
+        result.HasPrice      = (abi.flags & PSDK_LISTING_HAS_PRICE) != 0;
+        result.Locked        = (abi.flags & PSDK_LISTING_LOCKED) != 0;
+        result.EditGrace     = (abi.flags & PSDK_LISTING_EDIT_GRACE) != 0;
+        result.Secured       = (abi.flags & PSDK_LISTING_SECURED) != 0;
+        result.CannotRemove  = (abi.flags & PSDK_LISTING_CANNOT_REMOVE) != 0;
+        result.LockUntilUnix = abi.lock_until_unix;
+        result.Amount        = abi.amount;
+        result.PriceKind     = abi.price_kind;
+        result.Currency      = abi.currency;
+        result.Note          = std::move(note);
+        return result;
+    }
+
+    bool HasGrantedSkills() const {
+        return m_host &&
+               m_host->size_bytes >= offsetof(HostAbi, enumerate_item_granted_skills) +
+                   sizeof(m_host->enumerate_item_granted_skills) &&
+               m_host->enumerate_item_granted_skills;
+    }
+
+    // The skills the item grants (see GrantedSkillList): the skill an amulet rolled, the one a
+    // staff or a sceptre grants, with each gem's level and name.
+    GrantedSkillList ReadItemGrantedSkills(uintptr_t item) const {
+        GrantedSkillList result;
+        if (!HasGrantedSkills()) return result;
+        result.Supported = true;
+        result.Status = m_host->enumerate_item_granted_skills(item,
+            [](const GrantedSkillAbi* s, void* ud) -> int32_t {
+                // Copy the strings now: they are valid during this callback only.
+                if (s) static_cast<std::vector<GrantedSkill>*>(ud)->push_back(GrantedSkill::FromAbi(*s));
+                return 1;
+            }, &result.Skills);
+        if (result.Status < 0) result.Skills.clear();
+        return result;
+    }
+
+    // ---- Optional tail (desktop 396+): the offers of the Well of Souls window. Routed through
+    // m_host like the tail above, the pointer read only when the host's HostAbi covers it;
+    // HasUnveilOptions() says so up front. The offers are there only while the window shows them
+    // (after Reveal; during the reveal animation they appear one by one): poll a few times a
+    // second at most while the window is open. Each call reads the game anew (nothing is cached).
+    // The slot item: any offer's ItemEntity, or the inventory named "Unveiling1".
+
+    bool HasUnveilOptions() const {
+        return m_host &&
+               m_host->size_bytes >= offsetof(HostAbi, enumerate_unveil_options) +
+                   sizeof(m_host->enumerate_unveil_options) &&
+               m_host->enumerate_unveil_options;
+    }
+
+    // The offers on screen (see UnveilOptionList), each with its Mods.dat row, rolled values and
+    // its tier for the slot item's class.
+    UnveilOptionList ReadUnveilOptions() const {
+        UnveilOptionList result;
+        if (!HasUnveilOptions()) return result;
+        result.Supported = true;
+        result.Status = m_host->enumerate_unveil_options(
+            [](const UnveilOptionAbi* o, void* ud) -> int32_t {
+                // Copy the strings now: they are valid during this callback only.
+                if (o) static_cast<std::vector<UnveilOption>*>(ud)->push_back(UnveilOption::FromAbi(*o));
+                return 1;
+            }, &result.Options);
+        if (result.Status < 0) result.Options.clear();
+        return result;
+    }
+
+private:
+    // The NUL-terminated text in buf (at most size - 1 bytes when no NUL is found).
+    static std::string TextBeforeNul(const char* buf, size_t size) {
+        size_t n = 0;
+        while (n + 1 < size && buf[n] != '\0') ++n;
+        return std::string(buf, n);
     }
 };
 

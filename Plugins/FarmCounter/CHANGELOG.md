@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.7
+
+- Built with the current plugin SDK headers (desktop 396: the Well of Souls offers; desktop 395: merchant tab listings and item granted skills). Nothing changes in what the plugin does.
+
 ## 1.0.6
 
 - Statistics: "Delete all archived" says why it is off while nothing is archived yet (the archive holds only the runs of sessions closed with "New session"): a note under the button and a tip on it. With an archive, its tip says what it deletes.

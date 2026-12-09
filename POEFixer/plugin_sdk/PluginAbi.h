@@ -50,6 +50,24 @@ extern "C" {
 // Data-level contract only — no ABI change (added 2026-08-23, SDK stays v6).
 #define PSDK_INVENTORY_ID_GUILD_STASH 10002
 
+// The other host-synthesized inventory ids (NOT game inventory ids), each with its
+// InventoryService name. Data-level contract (SDK stays v6).
+//   PSDK_INVENTORY_ID_RITUAL_SHOP: the open Ritual shop ("Favours" window), "RitualShop".
+//   PSDK_INVENTORY_ID_NPC_SHOP: the open tab of an NPC shop (the "Buy or Sell" window),
+//     "NpcShop". By id only (get / enumerate_items / read_inventory_snapshot / scan):
+//     enumerate never lists it, as a Ctrl+click on a vendor's stock buys it.
+//   PSDK_INVENTORY_ID_MERCHANT_TAB_FIRST + k, k < PSDK_INVENTORY_ID_MERCHANT_TAB_COUNT: the
+//     player's own merchant-shop tabs (the hideout merchant's "Manage Shop" window), every one
+//     named "MerchantTab"; k is not the tab's number on screen. Only in the player's own
+//     hideout, only tabs the player has shown in that window since entering it, and only
+//     while a plugin keeps scanning them (a tab whose last reading is more than 5 s old reads
+//     as absent). By id only: enumerate never lists them, as a Ctrl+click takes a listed item
+//     out of the shop.
+#define PSDK_INVENTORY_ID_RITUAL_SHOP        10001
+#define PSDK_INVENTORY_ID_NPC_SHOP           10003
+#define PSDK_INVENTORY_ID_MERCHANT_TAB_FIRST 10100
+#define PSDK_INVENTORY_ID_MERCHANT_TAB_COUNT 64
+
 // Coarse entity classification (EntityInfoAbi::entity_type).
 typedef enum {
     PSDK_ENTITY_TYPE_UNIDENTIFIED      = 0,
@@ -807,6 +825,24 @@ typedef int32_t (*PsdkAreaRoomVisitorFn)(const AreaRoomAbi* room, void* userdata
 #define PSDK_GAMEDATA_GROUP_RADAR_ICONS 1   // the radar icon atlas (Resources/radar/icons.png)
 #define PSDK_GAMEDATA_GROUP_DAT_SCHEMA  2   // the .dat schema (Resources/dat-schema/schema.min.json)
 
+// An item's listing state (ItemListingAbi::flags), OR-combined.
+#define PSDK_LISTING_HAS_NOTE      0x01u   // the item carries a note (an empty note counts as none)
+#define PSDK_LISTING_HAS_PRICE     0x02u   // the note holds a price: amount and currency are set
+#define PSDK_LISTING_LOCKED        0x04u   // the game shows the padlock; lock_until_unix estimates its end
+#define PSDK_LISTING_EDIT_GRACE    0x08u   // the short grace after a price change, before the lock begins
+#define PSDK_LISTING_SECURED       0x10u   // the game marks the listing as secured by a buyer
+                                           // (the item tooltip's line)
+#define PSDK_LISTING_CANNOT_REMOVE 0x20u   // the game marks the listing as one the seller cannot
+                                           // take out now
+
+// The note's leading word (ItemListingAbi::price_kind), compared case-insensitively.
+#define PSDK_LISTING_PRICE_NONE  0   // no note, or a note that starts with another word
+#define PSDK_LISTING_PRICE_BO    1   // "~b/o"   buyout
+#define PSDK_LISTING_PRICE_PRICE 2   // "~price"
+#define PSDK_LISTING_PRICE_ABO   3   // "~a/b/o"
+#define PSDK_LISTING_PRICE_EABO  4   // "=a/b/o"
+#define PSDK_LISTING_PRICE_SKIP  5   // "~skip"  never priced: HAS_PRICE is never set with it
+
 // One stash object of the current area (HostAbi::enumerate_stash_objects), from
 // the host's stash-object list: every entity whose path names a stash of either
 // domain, those the entity list drops (invalid flag) included. `path` is
@@ -825,6 +861,47 @@ typedef struct StashObjectAbi {
                                  // "Metadata/MiscellaneousObjects/StashSkins/FairgravesGuildStash"
 } StashObjectAbi;
 typedef int32_t (*PsdkStashObjectVisitorFn)(const StashObjectAbi* obj, void* userdata);
+
+// One skill an item grants (HostAbi::enumerate_item_granted_skills): a skill gem the
+// item carries, such as the skill an amulet rolled or the one a staff or a sceptre
+// grants. `path` and `name` are host-owned and valid only during the callback.
+// Frozen: new per-skill data comes through a new HostAbi tail function.
+typedef struct GrantedSkillAbi {
+    uintptr_t   gem_entity;      // the gem's entity; changes whenever the game re-sends the item
+    int32_t     index;           // position in the item's list (0-based)
+    int32_t     level;           // the gem's level (1-40); -1 when unreadable
+    const char* path;            // ASCII metadata path of the gem; compare case-insensitively
+    const char* name;            // the gem's name in the game's language (usually the skill's
+                                 // name), UTF-8
+} GrantedSkillAbi;               // 32 bytes
+typedef int32_t (*PsdkGrantedSkillVisitorFn)(const GrantedSkillAbi* skill, void* userdata);
+
+// One offer of the Well of Souls window (HostAbi::enumerate_unveil_options): a modifier the game
+// offers, after Reveal, for the item in the well's slot. Unlike the frozen visitor structs above,
+// this one may grow at its end: the host sets size_bytes to the sizeof of its own UnveilOptionAbi,
+// and a reader trusts a field only when the field lies wholly within size_bytes (a plugin built
+// against a newer SDK than the host's treats the fields past it as absent). `id` and `affix_name`
+// are host-owned and valid only during the callback.
+typedef struct UnveilOptionAbi {
+    uint32_t    size_bytes;        // sizeof(UnveilOptionAbi) as the host was built
+    int32_t     index;             // the game's option number, 0-based, in display order
+    int32_t     selected;          // 1 = the offer the player clicked (Confirm not pressed yet)
+    int32_t     generation_type;   // 1 prefix, 2 suffix or 3 (Mods.dat GenerationType 3); a mod of
+                                   // any other type makes the whole call -1
+    int32_t     level;             // Mods.dat Level of the row
+    uint32_t    hash32;            // Mods.dat HASH32
+    int32_t     tier;              // 1 = best for the slot item's class (the number the game's
+                                   // advanced tooltip shows); 0 = no tier known
+    int32_t     tier_count;        // tiers of this mod for that class; 0 when tier is 0
+    int32_t     value_count;       // entries used in values (0-8)
+    int32_t     values[8];         // the rolled raw stat values in the mod's stat order (as
+                                   // InventoryService::ReadItemMods gives an item's mods)
+    uintptr_t   item_entity;       // the item in the slot (the inventory named "Unveiling1");
+                                   // 0 when unreadable
+    const char* id;                // Mods.dat Id, ASCII
+    const char* affix_name;        // the affix name in the game's language, UTF-8
+} UnveilOptionAbi;                 // 96 bytes
+typedef int32_t (*PsdkUnveilOptionVisitorFn)(const UnveilOptionAbi* option, void* userdata);
 
 // One tab of an open stash panel (HostAbi::enumerate_stash_tabs), or the
 // control that opens the tab list (its list_toggle out parameter). `name` is
@@ -1320,6 +1397,23 @@ typedef struct GamepadStatusAbi {
     int32_t  requested;            // 1: this plugin holds a gamepad_request_output
 } GamepadStatusAbi;
 
+// One item's shop listing: its note, the price in it and the lock
+// state. Standalone struct owned by the plugin: the host fills only what size_bytes
+// covers (at least through flags), writes the number of bytes it filled back into
+// size_bytes, and leaves bytes it does not know untouched; fields are only ever
+// appended.
+typedef struct ItemListingAbi {
+    uint32_t size_bytes;           // sizeof(ItemListingAbi) as the plugin was built
+    uint32_t flags;                // PSDK_LISTING_*
+    int64_t  lock_until_unix;      // when the lock ends, unix seconds; 0 = none. An estimate:
+                                   //   the server lifts the lock, sometimes earlier
+    double   amount;               // the price (> 0, not always whole); valid with HAS_PRICE
+    int32_t  price_kind;           // PSDK_LISTING_PRICE_*: the note's leading word
+    int32_t  note_bytes;           // full UTF-8 length of the note, without the NUL
+    char     currency[32];         // the currency code as the note wrote it, ASCII, e.g.
+                                   //   "divine"; "" without HAS_PRICE
+} ItemListingAbi;                  // 64 bytes
+
 // The root table handed to every plugin. version must equal PLUGIN_SDK_VERSION;
 // trust a field only when size_bytes covers it. Everything below d3d_device is
 // an APPEND-ONLY tail — add new host functions here, never in the middle.
@@ -1719,6 +1813,40 @@ typedef struct HostAbi {
     // count (a text cut to fit when out is small), 0 when the id or language is unknown.
     int32_t (*get_game_string)(const char* client_string_id, const char* game_code, char* out,
                                int32_t out_size);
+
+    // Optional append-only tail (after get_game_string, desktop 395): size-check before use.
+    // One item's shop listing and the skills an item grants, read from the game on each call
+    // (nothing is cached). item_entity is an item entity address: an inventory item's address
+    // from a scan of the last second (the game replaces a listed item's entity whenever its
+    // listing changes, so never keep one), or a WorldItem on the ground. Any thread.
+    //
+    // read_item_listing: the item's listing into out (ItemListingAbi; set out->size_bytes
+    // first: the host fills at most that many bytes, writes the number it filled back into
+    // size_bytes and leaves the bytes after them untouched) and its note into note (UTF-8,
+    // NUL-terminated, cut on a character boundary to fit note_size; NULL or 0 asks for
+    // out->note_bytes only). Returns 1 read (an item without a note too, without
+    // PSDK_LISTING_HAS_NOTE); 0 out is NULL or its size_bytes does not cover flags; -1
+    // unreadable (no item at the address, a value the host does not trust, a buffer it cannot
+    // write); -2 the host cannot read game memory now (no game, or no game data for this game
+    // build yet): ask again later. Use out and note only when the call returns 1.
+    int32_t (*read_item_listing)(uintptr_t item_entity, ItemListingAbi* out, char* note, int32_t note_size);
+    // enumerate_item_granted_skills: the skills the item grants (GrantedSkillAbi), in the
+    // item's order. Returns the number visited (cb may be NULL to count; cb returns 0 to stop);
+    // 0 when the item grants none; -1 unreadable; -2 as read_item_listing. A faulting cb ends
+    // the walk; the visits before it are counted.
+    int32_t (*enumerate_item_granted_skills)(uintptr_t item_entity, PsdkGrantedSkillVisitorFn cb,
+                                             void* userdata);
+
+    // Optional append-only tail (after enumerate_item_granted_skills, desktop 396): size-check
+    // before use. The offers of the Well of Souls window, read from the game on each call
+    // (nothing is cached). Any thread.
+    //
+    // enumerate_unveil_options: the offers the window shows after Reveal (UnveilOptionAbi; read
+    // a field only when size_bytes holds it), in the game's option order. Returns the number
+    // visited (cb may be NULL to count; cb returns 0 to stop); 0 when no offers are on screen (the
+    // window closed, or not revealed yet); -1 unreadable (a value the host does not trust); -2 as
+    // read_item_listing. A faulting cb ends the walk; the visits before it are counted.
+    int32_t (*enumerate_unveil_options)(PsdkUnveilOptionVisitorFn cb, void* userdata);
 } HostAbi;
 
 /* ===========================================================================
