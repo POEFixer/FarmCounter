@@ -624,15 +624,16 @@ struct Actor {
     }
 };
 
-// A unit's current action: Flags bitmask (IsUsingAbility() tests bit 0x400)
-// plus the target grid cell. From ComponentsService::ReadActorAction.
+// A unit's current action: the game's raw Flags bitmask (IsUsingAbility() tests
+// bit 0x800, its place since PoE2 1.0; 0x400 is another flag there) plus the
+// target grid cell. From ComponentsService::ReadActorAction.
 struct ActorAction {
     int  Flags = 0;
     int  DestX = 0;
     int  DestY = 0;
     bool Valid = false;
 
-    bool IsUsingAbility() const { return (Flags & 0x400) != 0; }
+    bool IsUsingAbility() const { return (Flags & 0x800) != 0; }
 
     static ActorAction FromAbi(const ActorActionAbi& a) {
         ActorAction r;
@@ -2055,9 +2056,11 @@ public:
     // One evaluated skill stat (EnumerateSkillStats). StatId is the Stats.dat
     // ROW INDEX + 1 (the game's runtime stat key — 0 is the "no stat"
     // sentinel), ascending within a set. Values are raw int32; many are x100
-    // fixed-point. Useful runtime ids: 691 = attacks/s*100, 692 = DPS*100,
-    // 695 = casts/s*100, 1982/1983 = avg damage per hit/use *100, 694 = base
-    // cast time ms, 2079 = "shows average damage instead of DPS" flag.
+    // fixed-point. Useful runtime ids on PoE2 1.0 (they move with the game's
+    // Stats table; match them by Stats.dat Id): 690 = attacks/s*100,
+    // 691 = DPS*100, 694 = casts/s*100, 1964/1965 = avg damage per hit/use
+    // *100, 693 = base cast time ms, 2062 = "shows average damage instead of
+    // DPS" flag.
     struct SkillStatEntry {
         int SetIndex = 0;   // groups pairs into the skill's stat sets (emission order)
         int StatId   = 0;

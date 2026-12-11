@@ -354,8 +354,9 @@ typedef struct {
     struct { int32_t x, y; } nodes[64];
 } PathfindingAbi;
 
-// A unit's current action: flags bitmask (bit 0x400 = using ability) + target
-// grid cell. Filled by HostAbi::read_actor_action from an Actor address.
+// A unit's current action: the game's raw flags bitmask (bit 0x800 = using an
+// ability since PoE2 1.0, 0x400 before; 0x80 = moving) + target grid cell.
+// Filled by HostAbi::read_actor_action from an Actor address.
 typedef struct {
     int32_t valid;
     int32_t flags;
@@ -1564,9 +1565,10 @@ typedef struct HostAbi {
     // every skill, persistent, and the source of the in-game skills-panel DPS
     // line; subsequent sets are the per-part stat sets (summon/command skills
     // keep their minion stats there). stat_id = Stats.dat row index + 1;
-    // values are raw int32, many x100 fixed-point (runtime ids: 691 aps*100,
-    // 692 dps*100, 695 cps*100, 1982/1983 avg dmg*100, 694 base cast time ms,
-    // 2079 show-average-instead-of-dps flag). The DPS family is computed for
+    // values are raw int32, many x100 fixed-point (runtime ids on PoE2 1.0:
+    // 690 aps*100, 691 dps*100, 694 cps*100, 1964/1965 avg dmg*100, 693 base
+    // cast time ms, 2062 show-average-instead-of-dps flag; the ids move with
+    // the game's Stats table, match them by Stats.dat Id). The DPS family is computed for
     // displayed contexts; alt contexts (infusion tabs, weapon swap) are
     // transient — absence means "not evaluated", not zero. Works for ANY
     // actor's skills, including minions. Append-only tail (2026-07-09).

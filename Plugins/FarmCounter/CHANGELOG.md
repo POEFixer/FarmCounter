@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.8
+
+- Path of Exile 2 1.0: the zone list is regenerated from the 1.0 game data, so the new campaign areas, maps and endgame areas are recognised by name.
+
 ## 1.0.7
 
 - Built with the current plugin SDK headers (desktop 396: the Well of Souls offers; desktop 395: merchant tab listings and item granted skills). Nothing changes in what the plugin does.
