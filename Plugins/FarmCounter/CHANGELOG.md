@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.9
+
+- Path of Exile 2 patch 1.0.0c: the zone list follows the game, so the maps the patch enabled or renamed are shown by their names (Cabaret, Cloister, Domicile, Ghetto, Mausoleum, Mezzanine, Plaza, Septic, Wharf and others).
+
 ## 1.0.8
 
 - Path of Exile 2 1.0: the zone list is regenerated from the 1.0 game data, so the new campaign areas, maps and endgame areas are recognised by name.
