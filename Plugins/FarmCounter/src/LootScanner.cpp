@@ -37,17 +37,11 @@ LootScanner::BuildSnapshot(const PluginSDK::Inventory& inv) {
             // unique on that base (e.g. "Utility Belt" -> Mageblood, "Sapphire"
             // -> Voices). Such a unique-category price is valid ONLY for an
             // actually-Unique item; a Normal/Magic/Rare base sharing the type
-            // would otherwise inherit it. Gate on true rarity: a resolved unique
-            // name already proves Unique (snapshot item.Rarity is 0 on the
-            // enumerate hot path), else read it from the Mods component — and
-            // only when a unique-category price actually hit, so non-unique loot
+            // would otherwise inherit it (OwnsUniquePrice). Asked only when a
+            // unique-category price actually hit, so non-unique loot
             // (currency/runes/gems) never pays for a memory read.
-            if (p.found && PriceProvider::IsUniqueCategory(p.category)) {
-                bool isUnique = !item.UniqueName.empty();
-                if (!isUnique && m_ctx && item.Address)
-                    isUnique = (m_ctx->Inventory.ReadItemRarity(item.Address) == 3);
-                if (!isUnique) p.found = false;
-            }
+            if (p.found && PriceProvider::IsUniqueCategory(p.category) && !OwnsUniquePrice(item, p.pricedBy))
+                p.found = false;
             if (p.found) {
                 s.chaosEach = p.chaos;
                 s.iconPath  = p.iconPath;  // resolved by the same lookup (render does zero price lookups); only for a kept price so a white base never shows the unique's icon
@@ -55,6 +49,24 @@ LootScanner::BuildSnapshot(const PluginSDK::Inventory& inv) {
         }
     }
     return snap;
+}
+
+// Whether a unique-category price belongs to this item. item.UniqueName alone never tells: the
+// host fills it from the item's Words, which an identified rare carries too (its random two-word
+// name), so a rare Sapphire called "Oblivion Hope" was counted at the price of Voices.
+bool LootScanner::OwnsUniquePrice(const PluginSDK::InventoryItem& item, const std::string& pricedBy) const {
+    const bool named = !item.UniqueName.empty();
+    // Priced by its identity: the host looks a unique up by its own name and a rare by its base
+    // type, so a price found under another name than the item's own is another item's. No game read.
+    if (named && !pricedBy.empty())
+        return PriceProvider::ToLower(pricedBy) == PriceProvider::ToLower(item.UniqueName);
+    // Priced by the shown name (an older host, or an item it could not read now), or an item
+    // without a name of its own: its rarity decides (the snapshot's item.Rarity is always 0).
+    const int rarity = (m_ctx && item.Address) ? m_ctx->Inventory.ReadItemRarity(item.Address) : 0;
+    // A named item is never Normal: 0 means the rarity could not be read, and the price was
+    // found under the item's own name.
+    if (named && rarity == 0) return true;
+    return rarity == 3;
 }
 
 // Two-phase targeted scan: phase 1 issues the request (Scan(1)) and arms m_pending;

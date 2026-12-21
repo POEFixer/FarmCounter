@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.0
+
+- Rare items no longer get the price of a unique. An identified rare (for example a rare Sapphire named "Oblivion Hope") was counted at the price of the most expensive unique on its base, hundreds of divines. Such an item now has no price unless you set one in Custom Prices.
+- Runs recorded before this version keep the values they were saved with: delete such a run in Statistics if its total is wrong.
+
 ## 1.0.9
 
 - Path of Exile 2 patch 1.0.0c: the zone list follows the game, so the maps the patch enabled or renamed are shown by their names (Cabaret, Cloister, Domicile, Ghetto, Mausoleum, Mezzanine, Plaza, Septic, Wharf and others).

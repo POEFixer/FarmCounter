@@ -36,6 +36,7 @@ public:
 
 private:
     std::unordered_map<std::string, InvSnapshot> BuildSnapshot(const PluginSDK::Inventory& inv);
+    bool OwnsUniquePrice(const PluginSDK::InventoryItem& item, const std::string& pricedBy) const;
     bool ReadPublished(std::unordered_map<std::string, InvSnapshot>& out, bool requireNew, uint64_t* scanStamp);
     const PluginSDK::Context* m_ctx = nullptr;
     PriceProvider* m_prices = nullptr;

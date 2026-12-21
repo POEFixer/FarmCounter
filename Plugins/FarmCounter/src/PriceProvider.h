@@ -61,8 +61,10 @@ private:
 class PriceProvider {
 public:
     // iconPath is the host-cached local PNG ("" until its background download
-    // finishes — callers re-resolve every scan, so icons self-heal).
-    struct Priced { bool found = false; float chaos = 0.0f; std::string category; std::string iconPath; };
+    // finishes — callers re-resolve every scan, so icons self-heal). pricedBy is the English
+    // name the host found the price of an item under (LookupItem); "" when it was looked up by
+    // the shown name, or is a custom price.
+    struct Priced { bool found = false; float chaos = 0.0f; std::string category; std::string iconPath; std::string pricedBy; };
 
     void SetContext(const PluginSDK::Context* ctx) { m_ctx = ctx; }
 
@@ -109,7 +111,7 @@ public:
         const ItemQuoteCache::Quote& q = known ? *known : fresh;
         auto cit = m_custom.find(ToLower(q.english));
         if (cit != m_custom.end()) return { true, cit->second * ExaltedInChaos(), {}, q.price.iconPath };
-        if (q.price.found) return { true, q.price.chaos, q.price.category, q.price.iconPath };
+        if (q.price.found) return { true, q.price.chaos, q.price.category, q.price.iconPath, q.english };
         return {};   // read and unpriced: never a guess by the shown name
     }
 
