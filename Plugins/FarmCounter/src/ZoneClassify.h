@@ -17,9 +17,11 @@ inline ZoneKind ClassifyZone(const std::string& n) {
             n == "Abyss_Depths2" || n == "Abyss_Depths3" || n == "Abyss_Boss1" || n == "Abyss_Boss2";
         if (k.isPassThrough) return k;
         // Existing FarmCounter intent: temples and expedition subareas remain
-        // farm visits even where the game's atlas-map flag is false.
+        // farm visits even where the game's atlas-map flag is false. So is The Last
+        // Bastion, the unclaimed castle of the Conquerors: a level 80 battle with the
+        // reward chest of the other castles.
         k.isMap = entry->isMapArea || n == "IncursionTemple" || n == "IncursionTemplePresent" ||
-            n.starts_with("ExpeditionSubArea_");
+            n == "Conquerors_Castle_Unclaimed" || n.starts_with("ExpeditionSubArea_");
         return k;
     }
     // MapHideout*_Claimable are combat areas (WorldAreas IsHideout = 0).

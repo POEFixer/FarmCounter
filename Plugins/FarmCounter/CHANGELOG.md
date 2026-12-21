@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1
+
+- The Last Bastion (the unclaimed castle) is counted as a map: its loot, kills, gold and time are recorded, and so is the item you take from its War Spoils chest. In the other Conquerors battles of the endgame the item taken from the chest was already counted, as soon as it is in your backpack.
+
 ## 1.1.0
 
 - Rare items no longer get the price of a unique. An identified rare (for example a rare Sapphire named "Oblivion Hope") was counted at the price of the most expensive unique on its base, hundreds of divines. Such an item now has no price unless you set one in Custom Prices.
