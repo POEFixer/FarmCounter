@@ -1,6 +1,6 @@
 # FarmCounter
 
-Current version: 1.1.1
+Current version: 1.1.2
 
 Requires POE2Fixer 366 or newer.
 

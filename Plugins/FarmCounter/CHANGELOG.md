@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.2
+
+- Path of Exile 2 patch 1.0.1: two hideouts are shown by their new names (Edge of Corruption Hideout, The Fractured Church Hideout).
+
 ## 1.1.1
 
 - The Last Bastion (the unclaimed castle) is counted as a map: its loot, kills, gold and time are recorded, and so is the item you take from its War Spoils chest. In the other Conquerors battles of the endgame the item taken from the chest was already counted, as soon as it is in your backpack.
