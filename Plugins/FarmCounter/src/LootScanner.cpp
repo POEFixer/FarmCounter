@@ -70,33 +70,44 @@ bool LootScanner::OwnsUniquePrice(const PluginSDK::InventoryItem& item, const st
 }
 
 // Two-phase targeted scan: phase 1 issues the request (Scan(1)) and arms m_pending;
-// phase 2 (>= 50ms later) reads the result and builds the snapshot. Throttle is
-// 1000ms (once per second) in all phases. Ported from the old ScanInventory
-// request/read loop (FarmCounter.cpp:1715-1738), with the host scan id changed
-// from -1 to 1 (THE FIX).
+// phase 2 (>= 50ms later, then every 50ms) reads the result and builds the snapshot.
+// A request a second, or at once after RequestNow. Phase 2 waits for a scan completed
+// after the request: the host's reader can take longer than 50ms, and another plugin's
+// scan can be older than the request. After 400ms any scan not read yet will do (the
+// host holds plugin scans back while its own automation runs, and scans by itself).
 bool LootScanner::RequestAndRead(std::unordered_map<std::string, InvSnapshot>& out) {
     auto now = Clock::now();
+    constexpr int interval = 1000;
     if (!m_pending) {
-        constexpr int interval = 1000;
-        if (now - m_lastScan < std::chrono::milliseconds(interval)) return false;
-        if (m_ctx) m_ctx->Inventory.Scan(1);
-        m_lastScan = now;
+        if (!m_requestNow && now - m_lastScan < std::chrono::milliseconds(interval)) return false;
+        m_requestNow = false;
+        if (m_ctx) {
+            m_stampAtRequest = m_ctx->Inventory.ReadSnapshot(1).ScanStamp;
+            m_ctx->Inventory.Scan(1);
+        }
+        m_lastScan = m_lastTry = now;
         m_pending  = true;
         return false;
     }
-    if (now - m_lastScan < std::chrono::milliseconds(50)) return false;
-    m_pending = false;
+    if (now - m_lastTry < std::chrono::milliseconds(50)) return false;
+    m_lastTry = now;
+    const bool late = now - m_lastScan >= std::chrono::milliseconds(400);
     uint64_t stamp = 0;
-    if (!ReadPublished(out, true, &stamp)) return false;
+    if (!ReadPublished(out, true, late ? 0 : m_stampAtRequest, &stamp)) {
+        if (now - m_lastScan >= std::chrono::milliseconds(interval)) m_pending = false;
+        return false;
+    }
+    m_pending = false;
     m_lastConsumedStamp = stamp;
+    if (stamp == 0 || stamp != m_stampAtRequest) m_readFrom = m_lastScan;   // else older: the bound stays
     return true;
 }
 
 bool LootScanner::ReadCurrent(std::unordered_map<std::string, InvSnapshot>& out, uint64_t* scanStamp) {
-    return ReadPublished(out, false, scanStamp);
+    return ReadPublished(out, false, 0, scanStamp);
 }
 
-bool LootScanner::ReadPublished(std::unordered_map<std::string, InvSnapshot>& out, bool requireNew, uint64_t* scanStamp) {
+bool LootScanner::ReadPublished(std::unordered_map<std::string, InvSnapshot>& out, bool requireNew, uint64_t refusedStamp, uint64_t* scanStamp) {
     if (!m_ctx) return false;
     auto coherent = m_ctx->Inventory.ReadSnapshot(1);
     std::vector<PluginSDK::Inventory> legacy;
@@ -104,6 +115,7 @@ bool LootScanner::ReadPublished(std::unordered_map<std::string, InvSnapshot>& ou
     if (coherent.Supported) {
         if (!coherent.Ready || coherent.ScanStamp == 0 ||
             !m_hasExpectedArea || coherent.AreaChangeCounter != m_expectedAreaCounter ||
+            coherent.ScanStamp == refusedStamp ||
             (requireNew && coherent.ScanStamp == m_lastConsumedStamp)) return false;
         player = &coherent.Value;
     } else {

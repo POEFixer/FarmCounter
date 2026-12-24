@@ -13,6 +13,7 @@
 #include "ZoneNames.h"
 #include "KillCounter.h"
 #include "ResourceReaders.h"
+#include "StashWatch.h"
 #include "XpTracker.h"
 #include "MapXpTracker.h"
 #include "../../../POEFixer/core/RetryGate.h"
@@ -93,6 +94,9 @@ public:
 
 private:
     void ScanInventory();
+    void AskStash();   // is a stash panel open? The answer goes to m_stash
+    void AbsorbStashMove(std::unordered_map<std::string, InvSnapshot>& baseline,
+                         const std::unordered_map<std::string, InvSnapshot>& current);
     void StartLiveRun();
     void UpdateLiveRun();
     void FinalizeMapRun();
@@ -132,6 +136,7 @@ private:
     bool m_HasBaselineCandidate = false;
     bool m_HasLastCurrentSnap = false;
     bool m_NeedBaseline  = true;
+    StashWatch m_stash;                  // tells the stash moves among the backpack changes
     bool m_InMap         = false;
     int  m_ActiveRunIdx           = -1;
     int  m_AccumulatedDurationSec = 0;   // sum of previous visits to current map instance
@@ -180,19 +185,21 @@ private:
     // run's gain, unlike a baseline-vs-total scheme). -1 = unarmed.
     int m_GoldLast = -1;
 
-    // Hiveblood map-gain baseline (+ carryover across hideout round-trips)
+    // Hiveblood map-gain baseline. It is kept while the run is suspended; what was spent meanwhile
+    // (the Genesis Tree and the Temple console stand in the league hubs) lowers it on the first
+    // reading back in the map, so the run keeps its gain. *AtExit: the total at the last reading in the map.
     int32_t m_HbBaseline    = 0;
     bool    m_HbHasBaseline = false;
     int32_t m_HbCachedTotal = 0;
     bool    m_HbHasCached   = false;
-    int32_t m_HbCarryoverBaseline    = 0;
-    bool    m_HbCarryoverHasBaseline = false;
+    int32_t m_HbAtExit      = 0;
+    bool    m_HbAway        = false;     // no reading in the map yet since the run was resumed
 
-    // Beacon (Atziri) map-gain baseline (+ carryover), cached last-good reading
+    // Beacon (Atziri) map-gain baseline, cached last-good reading
     int  m_ItBaseline    = 0;
     bool m_ItHasBaseline = false;
     int  m_ItCachedCur   = 0;
     bool m_ItHasCached   = false;
-    int  m_ItCarryoverBaseline    = 0;
-    bool m_ItCarryoverHasBaseline = false;
+    int  m_ItAtExit      = 0;
+    bool m_ItAway        = false;
 };

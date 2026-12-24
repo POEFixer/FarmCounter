@@ -7,6 +7,10 @@ struct ZoneKind { bool isHideout = false, isMap = false, isPassThrough = false; 
 
 inline ZoneKind ClassifyZone(const std::string& n) {
     ZoneKind k;
+    // League hubs the game flags as atlas maps although nothing is farmed there: Alva's Vaal Ruins in
+    // front of the Temple and the Breach monastery (Monastery of the Keepers), one room each with
+    // characters and a stash. Like a town they suspend the run, so a trip there and back resumes it.
+    if (n == "IncursionHubEndgame" || n == "ChayulaLeague") return k;
     auto has = [&](const char* s){ return n.find(s) != std::string::npos; };
     if (const auto* entry = ZoneCatalog::Lookup(n)) {
         k.isHideout = entry->isHideout;

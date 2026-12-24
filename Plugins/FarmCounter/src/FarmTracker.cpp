@@ -62,6 +62,7 @@ void FarmTracker::OnEnable() {
     m_HasLastCurrentSnap = false;
     m_BaselineReady = false;
     m_NeedBaseline  = true;
+    m_stash         = {};
     m_scanner.ResetTiming();
     m_GoldLast        = -1;    // first fresh read only arms, never attributes
     m_KillsRebaseline = true;  // ditto for the per-area kill counters
@@ -202,11 +203,6 @@ void FarmTracker::OnFrame(const PluginSDK::Snapshot& snap,
                 m_scanner.ResetTiming();
                 m_IsResume      = true;   // skip the 1500ms settle delay
                 m_ZoneEnterTime = Clock::now();
-                // Restore Hiveblood/beacon baselines so map gains keep accumulating.
-                m_HbHasBaseline = m_HbCarryoverHasBaseline;
-                m_HbBaseline    = m_HbCarryoverBaseline;
-                m_ItHasBaseline = m_ItCarryoverHasBaseline;
-                m_ItBaseline    = m_ItCarryoverBaseline;
                 m_MapModRetry.Reset(Clock::now());
                 // m_AccumulatedDurationSec already holds time from previous visits;
                 // m_ActiveRunIdx is still valid (we never finalized on exit) — just continue.
@@ -237,14 +233,12 @@ void FarmTracker::OnFrame(const PluginSDK::Snapshot& snap,
             m_InMap                  = true;
             // Reset map-gain baselines for the new map — a fresh baseline is
             // captured from the first in-map read below.
-            m_HbCarryoverHasBaseline = false;
-            m_HbCarryoverBaseline    = 0;
             m_HbHasBaseline          = false;
             m_HbBaseline             = 0;
-            m_ItCarryoverHasBaseline = false;
-            m_ItCarryoverBaseline    = 0;
+            m_HbAway                 = false;
             m_ItHasBaseline          = false;
             m_ItBaseline             = 0;
+            m_ItAway                 = false;
             m_MapModRetry.Reset(Clock::now());
             StartLiveRun();
         } else {
@@ -274,11 +268,11 @@ void FarmTracker::OnFrame(const PluginSDK::Snapshot& snap,
                     m_AccumulatedDurationSec += CurrentMapSec();
                     // carry over loot so the next visit's diff merges on top
                     m_CarryoverLoot          = m_LootLog;
-                    // save Hb/It baselines so map gains survive the hideout round-trip
-                    m_HbCarryoverHasBaseline = m_HbHasBaseline;
-                    m_HbCarryoverBaseline    = m_HbBaseline;
-                    m_ItCarryoverHasBaseline = m_ItHasBaseline;
-                    m_ItCarryoverBaseline    = m_ItBaseline;
+                    // the totals the map is left with: what is spent before the return is no loss
+                    // (kept while a counter had no reading yet since the last return: that visit was too short)
+                    if (!m_HbAway) m_HbAtExit = m_HbCachedTotal;
+                    if (!m_ItAway) m_ItAtExit = m_ItCachedCur;
+                    m_HbAway = m_ItAway = true;
                     // persist current state so it survives a crash/close (save on map exit)
                     Save();
                 }
@@ -294,22 +288,39 @@ void FarmTracker::OnFrame(const PluginSDK::Snapshot& snap,
     // ── Hiveblood / beacon baseline capture. Runs every frame after zone
     //    detection so the live baseline reset above is recaptured from the
     //    first in-map read. ──────────────────────────────────────────────────
+    // What was spent while the run was suspended: down to the lower of the last total seen there and the
+    // first one back in the map, so a gain before that first reading still counts.
+    const auto spentAway = [](int atExit, int lastSeen, int now) {
+        return (std::max)(0, atExit - (std::min)(lastSeen, now));
+    };
     if (hb.ok) {
+        const int32_t lastSeen = m_HbCachedTotal;
         m_HbCachedTotal = hb.total;
         m_HbHasCached   = true;
         // Capture the baseline only on a fresh read; a cached/stale frame must
         // not arm a new baseline.
-        if (!hb.cached && hb.total > 0 && !m_HbHasBaseline) {
-            m_HbBaseline    = hb.total;
-            m_HbHasBaseline = true;
+        if (m_InMap && !hb.cached && hb.total > 0) {
+            if (!m_HbHasBaseline) {
+                m_HbBaseline    = hb.total;
+                m_HbHasBaseline = true;
+            } else if (m_HbAway) {
+                m_HbBaseline -= spentAway(m_HbAtExit, lastSeen, hb.total);
+            }
+            m_HbAway = false;
         }
     }
     if (it.ok) {
+        const int lastSeen = m_ItCachedCur;
         m_ItCachedCur = it.cur;
         m_ItHasCached = true;
-        if (m_InMap && !m_ItHasBaseline) {
-            m_ItBaseline    = it.cur;
-            m_ItHasBaseline = true;
+        if (m_InMap) {
+            if (!m_ItHasBaseline) {
+                m_ItBaseline    = it.cur;
+                m_ItHasBaseline = true;
+            } else if (m_ItAway) {
+                m_ItBaseline -= spentAway(m_ItAtExit, lastSeen, it.cur);
+            }
+            m_ItAway = false;
         }
     }
 
@@ -428,7 +439,27 @@ void FarmTracker::AccumulateKills(const KillCounter* kills) {
 
 // ── Inventory scan orchestration ─────────────────────────────────────────────
 
+// The question walks the game's panels (about 800 small reads), so StashWatch paces it.
+void FarmTracker::AskStash() {
+    if (!m_ctx->Game.HasStashTabs()) return;   // a host before desktop 365 cannot tell
+    const bool open = m_ctx->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own).IsOpen() ||
+        m_ctx->Game.EnumerateStashTabs(PluginSDK::StashDomain::Guild).IsOpen();
+    if (m_stash.Answer(open, Clock::now())) m_scanner.RequestNow();
+}
+
+// Leaves the part of the change since the last read that was moved through a stash out of the loot.
+void FarmTracker::AbsorbStashMove(std::unordered_map<std::string, InvSnapshot>& baseline,
+                                  const std::unordered_map<std::string, InvSnapshot>& current) {
+    if (!m_HasLastCurrentSnap || SnapshotStable(current, m_LastCurrentSnap)) return;
+    // The panel can have opened since the last question.
+    if (m_stash.Judge(Clock::now()) == StashWatch::Change::Loot) AskStash();
+    const auto change = m_stash.Judge(Clock::now());
+    if (change != StashWatch::Change::Loot)
+        AbsorbMove(baseline, m_LastCurrentSnap, current, change == StashWatch::Change::MovedOrGain);
+}
+
 void FarmTracker::ScanInventory() {
+    if (m_stash.AskDue(Clock::now())) AskStash();
     std::unordered_map<std::string, InvSnapshot> snap;
     if (!m_scanner.RequestAndRead(snap)) return;
 
@@ -440,6 +471,8 @@ void FarmTracker::ScanInventory() {
         if (sinceEnter < 1500) return;
     }
 
+    if (!m_NeedBaseline) AbsorbStashMove(m_BaselineSnap, snap);
+    m_stash.Read(m_scanner.ReadFrom());
     m_LastCurrentSnap = snap;
     m_HasLastCurrentSnap = true;
     if (m_NeedBaseline) {
@@ -486,9 +519,9 @@ void FarmTracker::UpdateLiveRun() {
     float exRate = m_prices ? m_prices->ExaltedInChaos() : 1.f;
     MapRun& r = m_MapRuns[m_ActiveRunIdx];
     const int duration = m_AccumulatedDurationSec + CurrentMapSec();
-    const int hiveblood = m_HbHasCached && m_HbHasBaseline && m_HbCachedTotal >= m_HbBaseline
+    const int hiveblood = m_HbHasCached && m_HbHasBaseline && !m_HbAway && m_HbCachedTotal >= m_HbBaseline
         ? m_HbCachedTotal - m_HbBaseline : r.hivebloodGain;
-    const int beacons = m_ItHasCached && m_ItHasBaseline && m_ItCachedCur >= m_ItBaseline
+    const int beacons = m_ItHasCached && m_ItHasBaseline && !m_ItAway && m_ItCachedCur >= m_ItBaseline
         ? m_ItCachedCur - m_ItBaseline : r.beaconGain;
     const bool sameLoot = r.loot.size() == m_LootLog.size() &&
         std::equal(r.loot.begin(), r.loot.end(), m_LootLog.begin(), [](const LootEntry& a, const LootEntry& b) {
@@ -576,7 +609,10 @@ bool FarmTracker::NewSession() {
         // A completed host scan can arrive between the last periodic diff and
         // the click. Attribute its pre-reset pickups to the archived candidate,
         // while using precisely the same snapshot as the new segment baseline.
-        old->loot = DiffLoot(m_BaselineSnap, resetSnapshot, m_CarryoverLoot);
+        // An item that came out of an open stash since then belongs to neither run.
+        auto baseline = m_BaselineSnap;
+        AbsorbStashMove(baseline, resetSnapshot);
+        old->loot = DiffLoot(baseline, resetSnapshot, m_CarryoverLoot);
         old->totalChaos = 0.f;
         for (const auto& item : old->loot) old->totalChaos += item.chaosEach * (float)item.stackCount;
     }
@@ -610,8 +646,7 @@ bool FarmTracker::NewSession() {
     m_HbBaseline = m_HbHasBaseline ? m_HbCachedTotal : 0;
     m_ItHasBaseline = restartMap && m_ItHasCached;
     m_ItBaseline = m_ItHasBaseline ? m_ItCachedCur : 0;
-    m_HbCarryoverHasBaseline = false;
-    m_ItCarryoverHasBaseline = false;
+    m_HbAway = m_ItAway = false;
     // Gold/kills keep their last observed counters as the new delta boundary;
     // clearing them would either recount old gains or swallow the first pickup.
     // While Esc-paused, anchor to the pause start: the resume shift adds the

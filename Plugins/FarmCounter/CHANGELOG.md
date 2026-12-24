@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.3
+
+- Items you move between the backpack and a stash are no longer counted, wherever the stash stands: at the entrance of The Burning Monolith and the other pinnacle areas, in the Simulacrum, in a claimed hideout map. What you take out is not added to the loot, and loot you put away stays in the run's total instead of being subtracted. This works for your own stash and the guild stash.
+- The Vaal Ruins (in front of Atziri's Temple) and the Monastery of the Keepers are no longer recorded as maps. A visit there pauses the current run, and going back into the same Temple or map continues it.
+- Hiveblood and Atziri beacons you spend between two visits of the same map no longer lower the gain of its run.
+- Runs recorded before this version keep their values: delete such a run in Statistics if its total is wrong.
+
 ## 1.1.2
 
 - Path of Exile 2 patch 1.0.1: two hideouts are shown by their new names (Edge of Corruption Hideout, The Fractured Church Hideout).

@@ -33,16 +33,24 @@ public:
     // A supporting host must provide a distinct completed-scan token. Retained
     // data from a suppressed/coalesced scan request cannot count as a second read.
     bool RequestAndRead(std::unordered_map<std::string, InvSnapshot>& out);
+    // The next RequestAndRead asks for a fresh backpack without waiting for its turn.
+    void RequestNow() { m_pending = false; m_requestNow = true; }
+    // The last read shows the backpack at this time or later.
+    std::chrono::steady_clock::time_point ReadFrom() const { return m_readFrom; }
 
 private:
     std::unordered_map<std::string, InvSnapshot> BuildSnapshot(const PluginSDK::Inventory& inv);
     bool OwnsUniquePrice(const PluginSDK::InventoryItem& item, const std::string& pricedBy) const;
-    bool ReadPublished(std::unordered_map<std::string, InvSnapshot>& out, bool requireNew, uint64_t* scanStamp);
+    bool ReadPublished(std::unordered_map<std::string, InvSnapshot>& out, bool requireNew, uint64_t refusedStamp, uint64_t* scanStamp);
     const PluginSDK::Context* m_ctx = nullptr;
     PriceProvider* m_prices = nullptr;
     ItemQuoteCache m_quotes;   // the host's by-item price answers for this area and price revision
     std::chrono::steady_clock::time_point m_lastScan{};
+    std::chrono::steady_clock::time_point m_lastTry{};
+    std::chrono::steady_clock::time_point m_readFrom{};
     bool m_pending = false;
+    bool m_requestNow = false;
+    uint64_t m_stampAtRequest = 0;   // the backpack already published when the request was made
     uint64_t m_lastConsumedStamp = 0;
     uint64_t m_expectedAreaCounter = 0;
     bool m_hasExpectedArea = false;

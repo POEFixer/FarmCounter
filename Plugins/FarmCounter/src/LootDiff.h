@@ -44,6 +44,30 @@ inline std::vector<LootEntry> DiffLoot(
     return out;
 }
 
+// Items moved between the backpack and a stash are no loot: what changed from `previous` to `current`
+// shifts the baseline, so DiffLoot reports the same loot before and after the move. A baseline count
+// may go below zero (loot put into the stash): the loot stays, at the price its entry keeps here.
+// gainsAreLoot: what was added came from the ground, only what left the backpack was moved.
+inline void AbsorbMove(std::unordered_map<std::string, InvSnapshot>& baseline,
+                       const std::unordered_map<std::string, InvSnapshot>& previous,
+                       const std::unordered_map<std::string, InvSnapshot>& current, bool gainsAreLoot) {
+    auto shift = [&baseline, gainsAreLoot](const std::string& name, const InvSnapshot& item, int count) {
+        if (count == 0 || (gainsAreLoot && count > 0)) return;
+        const auto [entry, added] = baseline.try_emplace(name, item);
+        InvSnapshot& base = entry->second;
+        if (added) base.stackCount = 0;
+        base.stackCount += count;
+        if (base.chaosEach == 0.0f) base.chaosEach = item.chaosEach;
+        if (base.iconPath.empty()) base.iconPath = item.iconPath;
+    };
+    for (const auto& [name, item] : current) {
+        const auto before = previous.find(name);
+        shift(name, item, item.stackCount - (before == previous.end() ? 0 : before->second.stackCount));
+    }
+    for (const auto& [name, item] : previous)
+        if (!current.contains(name)) shift(name, item, -item.stackCount);
+}
+
 // True when two inventory snapshots hold the same items by NAME and STACKCOUNT.
 // The game fills the backpack item list a delay after map-enter (~10-15s), so the
 // first non-empty read can be a PARTIAL inventory. A baseline is only locked once two

@@ -126,6 +126,7 @@
     <ClInclude Include="src\KillCounter.h" />
     <ClInclude Include="src\LootDiff.h" />
     <ClInclude Include="src\LootScanner.h" />
+    <ClInclude Include="src\StashWatch.h" />
     <ClInclude Include="src\Persistence.h" />
     <ClInclude Include="src\PriceProvider.h" />
     <ClInclude Include="src\ResourceReaders.h" />

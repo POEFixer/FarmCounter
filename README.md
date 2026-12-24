@@ -1,12 +1,26 @@
 # FarmCounter
 
-Current version: 1.1.2
+Current version: 1.1.3
 
 Requires POE2Fixer 366 or newer.
 
 FarmCounter records map runs, signed loot changes, prices, map time, kills,
 gold, Hiveblood and Atziri beacons. XP/hour and current-map XP are independent
 overlay measurements.
+
+## What counts as loot
+
+Loot is what the backpack gains or loses during a map run. Items moved between
+the backpack and an open stash, your own or the guild's, do not count in either
+direction: what you take out is not added, and loot you put away stays in the
+run's total. This matters in areas that have a stash of their own, such as The
+Burning Monolith and the other pinnacle areas or the Simulacrum. An item picked
+up within about a second after the stash closes can be left out too.
+Hiveblood and beacons spent between two visits of a map do not lower its gain.
+
+Towns, hideouts, the Vaal Ruins in front of Atziri's Temple and the Monastery of
+the Keepers are not map runs. A visit there pauses the current run; going back
+into the same map or Temple continues it.
 
 ## Statistics
 
