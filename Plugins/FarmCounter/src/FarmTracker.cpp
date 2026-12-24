@@ -63,6 +63,10 @@ void FarmTracker::OnEnable() {
     m_BaselineReady = false;
     m_NeedBaseline  = true;
     m_stash         = {};
+    m_ground.Clear();
+    m_scanner.WatchHand(false);
+    m_LastStashReadAsked = false;
+    m_LastBackpackRead = {};
     m_scanner.ResetTiming();
     m_GoldLast        = -1;    // first fresh read only arms, never attributes
     m_KillsRebaseline = true;  // ditto for the per-area kill counters
@@ -440,26 +444,37 @@ void FarmTracker::AccumulateKills(const KillCounter* kills) {
 // ── Inventory scan orchestration ─────────────────────────────────────────────
 
 // The question walks the game's panels (about 800 small reads), so StashWatch paces it.
-void FarmTracker::AskStash() {
+void FarmTracker::WatchStash() {
     if (!m_ctx->Game.HasStashTabs()) return;   // a host before desktop 365 cannot tell
-    const bool open = m_ctx->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own).IsOpen() ||
-        m_ctx->Game.EnumerateStashTabs(PluginSDK::StashDomain::Guild).IsOpen();
-    if (m_stash.Answer(open, Clock::now())) m_scanner.RequestNow();
+    if (m_stash.AskDue(Clock::now())) {
+        const bool open = m_ctx->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own).IsOpen() ||
+            m_ctx->Game.EnumerateStashTabs(PluginSDK::StashDomain::Guild).IsOpen();
+        if (m_stash.Answer(open, Clock::now())) m_scanner.RequestNow();
+        if (m_stash.Visit()) m_ground.Look(*m_ctx);
+    }
+    const bool lastRead = m_stash.LastReadDue(Clock::now());
+    if (lastRead && !m_LastStashReadAsked) {
+        m_scanner.WatchHand(true);
+        m_scanner.RequestNow();
+    }
+    m_LastStashReadAsked = lastRead;
 }
 
 // Leaves the part of the change since the last read that was moved through a stash out of the loot.
-void FarmTracker::AbsorbStashMove(std::unordered_map<std::string, InvSnapshot>& baseline,
-                                  const std::unordered_map<std::string, InvSnapshot>& current) {
+void FarmTracker::AbsorbStashMove(const std::unordered_map<std::string, InvSnapshot>& current) {
     if (!m_HasLastCurrentSnap || SnapshotStable(current, m_LastCurrentSnap)) return;
-    // The panel can have opened since the last question.
-    if (m_stash.Judge(Clock::now()) == StashWatch::Change::Loot) AskStash();
-    const auto change = m_stash.Judge(Clock::now());
-    if (change != StashWatch::Change::Loot)
-        AbsorbMove(baseline, m_LastCurrentSnap, current, change == StashWatch::Change::MovedOrGain);
+    const auto change = m_stash.Judge(m_scanner.LastRead());
+    if (change == StashWatch::Change::Loot) return;
+    m_ground.Look(*m_ctx);   // a drop picked up since the last look
+    AbsorbMove(m_BaselineSnap, m_LastCurrentSnap, current, [&](const std::string& name, int count) {
+        const bool added = count > 0;
+        const int picked = m_ground.Take(name, added ? count : (std::numeric_limits<int>::max)(), m_LastBackpackRead);
+        return added && change == StashWatch::Change::JustOpened ? count : picked;
+    });
 }
 
 void FarmTracker::ScanInventory() {
-    if (m_stash.AskDue(Clock::now())) AskStash();
+    WatchStash();
     std::unordered_map<std::string, InvSnapshot> snap;
     if (!m_scanner.RequestAndRead(snap)) return;
 
@@ -471,8 +486,14 @@ void FarmTracker::ScanInventory() {
         if (sinceEnter < 1500) return;
     }
 
-    if (!m_NeedBaseline) AbsorbStashMove(m_BaselineSnap, snap);
-    m_stash.Read(m_scanner.ReadFrom());
+    if (!m_NeedBaseline) AbsorbStashMove(snap);
+    m_stash.Read(m_scanner.LastRead());
+    m_LastBackpackRead = m_scanner.LastRead().from;
+    if (!m_stash.Visit()) m_ground.Clear();
+    // During a visit the item on the cursor counts with the backpack (the first read of a visit goes
+    // without: it is urgent, and nobody holds one yet). One still held at its end is counted on, so
+    // putting it down later is no pickup.
+    m_scanner.WatchHand(m_stash.Visit() || m_scanner.HandHeld());
     m_LastCurrentSnap = snap;
     m_HasLastCurrentSnap = true;
     if (m_NeedBaseline) {
@@ -595,7 +616,14 @@ bool FarmTracker::NewSession() {
     const bool restartMap = m_InMap && !m_MapZoneName.empty();
     std::unordered_map<std::string, InvSnapshot> resetSnapshot;
     uint64_t resetStamp = 0;
-    const bool ready = restartMap && m_BaselineReady && m_HasLastCurrentSnap && m_scanner.ReadCurrent(resetSnapshot, &resetStamp);
+    bool ready = restartMap && m_BaselineReady && m_HasLastCurrentSnap;
+    if (ready && (m_stash.Visit() || m_scanner.HandHeld())) {
+        // Beside an open stash, or with an item on the cursor, a published backpack does not tell what is
+        // loot: the last read is the boundary, and the new run judges what came after it.
+        resetSnapshot = m_LastCurrentSnap;
+    } else if (ready) {
+        ready = m_scanner.ReadCurrent(resetSnapshot, &resetStamp);
+    }
     // Reserve/copy before COMMIT so publishing the next history is a no-throw
     // swap. A reset inside HungerBoss retains the parent map's identity.
     auto nextRuns = m_MapRuns;
@@ -609,10 +637,7 @@ bool FarmTracker::NewSession() {
         // A completed host scan can arrive between the last periodic diff and
         // the click. Attribute its pre-reset pickups to the archived candidate,
         // while using precisely the same snapshot as the new segment baseline.
-        // An item that came out of an open stash since then belongs to neither run.
-        auto baseline = m_BaselineSnap;
-        AbsorbStashMove(baseline, resetSnapshot);
-        old->loot = DiffLoot(baseline, resetSnapshot, m_CarryoverLoot);
+        old->loot = DiffLoot(m_BaselineSnap, resetSnapshot, m_CarryoverLoot);
         old->totalChaos = 0.f;
         for (const auto& item : old->loot) old->totalChaos += item.chaosEach * (float)item.stackCount;
     }

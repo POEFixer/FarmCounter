@@ -47,12 +47,16 @@ inline std::vector<LootEntry> DiffLoot(
 // Items moved between the backpack and a stash are no loot: what changed from `previous` to `current`
 // shifts the baseline, so DiffLoot reports the same loot before and after the move. A baseline count
 // may go below zero (loot put into the stash): the loot stays, at the price its entry keeps here.
-// gainsAreLoot: what was added came from the ground, only what left the backpack was moved.
+// pickedUp(name, change) answers how many of an item came from the ground meanwhile: those stay loot. Of
+// items added (change > 0) no more than that; when some left the backpack any number can have come.
+template <class PickedUp>
 inline void AbsorbMove(std::unordered_map<std::string, InvSnapshot>& baseline,
                        const std::unordered_map<std::string, InvSnapshot>& previous,
-                       const std::unordered_map<std::string, InvSnapshot>& current, bool gainsAreLoot) {
-    auto shift = [&baseline, gainsAreLoot](const std::string& name, const InvSnapshot& item, int count) {
-        if (count == 0 || (gainsAreLoot && count > 0)) return;
+                       const std::unordered_map<std::string, InvSnapshot>& current, PickedUp pickedUp) {
+    auto shift = [&](const std::string& name, const InvSnapshot& item, int count) {
+        if (count == 0) return;
+        count -= pickedUp(name, count);
+        if (count == 0) return;
         const auto [entry, added] = baseline.try_emplace(name, item);
         InvSnapshot& base = entry->second;
         if (added) base.stackCount = 0;

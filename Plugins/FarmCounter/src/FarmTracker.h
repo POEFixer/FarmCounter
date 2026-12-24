@@ -14,6 +14,7 @@
 #include "KillCounter.h"
 #include "ResourceReaders.h"
 #include "StashWatch.h"
+#include "GroundWatch.h"
 #include "XpTracker.h"
 #include "MapXpTracker.h"
 #include "../../../POEFixer/core/RetryGate.h"
@@ -94,9 +95,8 @@ public:
 
 private:
     void ScanInventory();
-    void AskStash();   // is a stash panel open? The answer goes to m_stash
-    void AbsorbStashMove(std::unordered_map<std::string, InvSnapshot>& baseline,
-                         const std::unordered_map<std::string, InvSnapshot>& current);
+    void WatchStash();   // is a stash panel open? Follows a visit and asks for the reads it needs
+    void AbsorbStashMove(const std::unordered_map<std::string, InvSnapshot>& current);
     void StartLiveRun();
     void UpdateLiveRun();
     void FinalizeMapRun();
@@ -136,7 +136,10 @@ private:
     bool m_HasBaselineCandidate = false;
     bool m_HasLastCurrentSnap = false;
     bool m_NeedBaseline  = true;
-    StashWatch m_stash;                  // tells the stash moves among the backpack changes
+    StashWatch  m_stash;                 // tells the stash moves among the backpack changes
+    GroundWatch m_ground;                // ... and this the pickups among those
+    bool        m_LastStashReadAsked = false;
+    Clock::time_point m_LastBackpackRead{};
     bool m_InMap         = false;
     int  m_ActiveRunIdx           = -1;
     int  m_AccumulatedDurationSec = 0;   // sum of previous visits to current map instance

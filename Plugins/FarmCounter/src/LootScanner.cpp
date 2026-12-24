@@ -1,8 +1,12 @@
 #include "LootScanner.h"
+#include "LootDiff.h"
 #include <unordered_set>
 #include <algorithm>
 
 using Clock = std::chrono::steady_clock;
+
+static constexpr int kBackpackId = 1;    // "MainInventory1"
+static constexpr int kHandId     = 13;   // "Cursor1": the item held on the cursor
 
 // Build a name->InvSnapshot map from the player backpack. Ported from the old
 // monolith's BuildSnapshot (FarmCounter.cpp:1686-1717); the price block now goes
@@ -69,53 +73,104 @@ bool LootScanner::OwnsUniquePrice(const PluginSDK::InventoryItem& item, const st
     return rarity == 3;
 }
 
-// Two-phase targeted scan: phase 1 issues the request (Scan(1)) and arms m_pending;
-// phase 2 (>= 50ms later, then every 50ms) reads the result and builds the snapshot.
-// A request a second, or at once after RequestNow. Phase 2 waits for a scan completed
-// after the request: the host's reader can take longer than 50ms, and another plugin's
-// scan can be older than the request. After 400ms any scan not read yet will do (the
-// host holds plugin scans back while its own automation runs, and scans by itself).
+// A read asks the host for a targeted scan and looks every 30ms for its result. One read a second, or
+// at once after RequestNow. It waits for a scan completed after its own request (another plugin's can be
+// older) and asks again when none came: the host keeps one waiting request, and another plugin's full
+// scan takes its place. A full scan never tells what the cursor holds, nor the backpack while no panel
+// shows it. How long it waits before asking again follows the host's own pace: on a slow one every
+// needless request is another long scan. After a second any backpack scan not read yet will do: the host holds plugin scans back while its
+// own automation runs, and scans by itself. A cursor that does not answer for three seconds is taken to
+// hold what it held before.
 bool LootScanner::RequestAndRead(std::unordered_map<std::string, InvSnapshot>& out) {
-    auto now = Clock::now();
-    constexpr int interval = 1000;
-    if (!m_pending) {
-        if (!m_requestNow && now - m_lastScan < std::chrono::milliseconds(interval)) return false;
+    const auto now = Clock::now();
+    if (m_step == Step::Idle) {
+        if (!m_requestNow && now - m_lastScan < std::chrono::milliseconds(1000)) return false;
         m_requestNow = false;
-        if (m_ctx) {
-            m_stampAtRequest = m_ctx->Inventory.ReadSnapshot(1).ScanStamp;
-            m_ctx->Inventory.Scan(1);
-        }
-        m_lastScan = m_lastTry = now;
-        m_pending  = true;
+        m_lastScan = now;
+        Request(m_watchHand && !m_handKnown ? Step::HandBefore : Step::Backpack, now);
         return false;
     }
-    if (now - m_lastTry < std::chrono::milliseconds(50)) return false;
-    m_lastTry = now;
-    const bool late = now - m_lastScan >= std::chrono::milliseconds(400);
+    if (now - m_lastLook < std::chrono::milliseconds(30)) return false;
+    m_lastLook = now;
+    const bool backpack = m_step == Step::Backpack;
+    const bool overdue = now - m_requestedAt >= std::chrono::milliseconds(backpack ? 1000 : 3000);
+    std::unordered_map<std::string, InvSnapshot> snap;
     uint64_t stamp = 0;
-    if (!ReadPublished(out, true, late ? 0 : m_stampAtRequest, &stamp)) {
-        if (now - m_lastScan >= std::chrono::milliseconds(interval)) m_pending = false;
-        return false;
+    bool read = ReadPublished(backpack ? kBackpackId : kHandId, snap, backpack, &stamp);
+    // The scan published already is older than the request. One under way when the request was made is
+    // published after it, and still older.
+    const bool older = read && stamp != 0 && (stamp == m_stampAtRequest ||
+        SpanOf(stamp, m_requestedAt, now).to + std::chrono::milliseconds(1) <= m_requestedAt);
+    if (older && !(backpack && overdue)) read = false;
+    if (!read) {
+        if (backpack || !overdue) {
+            if (now - m_askedAt >= m_patience) Ask(now);
+            return false;
+        }
+        snap = m_hand;
     }
-    m_pending = false;
-    m_lastConsumedStamp = stamp;
-    if (stamp == 0 || stamp != m_stampAtRequest) m_readFrom = m_lastScan;   // else older: the bound stays
+    if (backpack) {
+        m_lastConsumedStamp = stamp;
+        m_read = SpanOf(stamp, older ? m_read.from : m_requestedAt, now);
+        if (!older) m_patience = std::clamp<Clock::duration>(2 * (now - m_read.from), kPatience, std::chrono::milliseconds(1000));
+        m_backpack = std::move(snap);
+        if (m_watchHand) { Request(Step::HandAfter, now); return false; }
+    } else {
+        const bool settled = m_step == Step::HandAfter && SnapshotStable(snap, m_hand);
+        m_hand = std::move(snap);
+        m_handKnown = true;
+        if (!settled) { Request(Step::Backpack, now); return false; }
+    }
+    m_step = Step::Idle;
+    out = std::move(m_backpack);
+    for (const auto& [name, item] : m_hand) {
+        const auto [entry, added] = out.try_emplace(name, item);
+        if (!added) entry->second.stackCount += item.stackCount;
+    }
     return true;
 }
 
-bool LootScanner::ReadCurrent(std::unordered_map<std::string, InvSnapshot>& out, uint64_t* scanStamp) {
-    return ReadPublished(out, false, 0, scanStamp);
+void LootScanner::Request(Step step, Clock::time_point now) {
+    m_step = step;
+    m_requestedAt = m_lastLook = now;
+    m_stampAtRequest = m_ctx ? m_ctx->Inventory.ReadSnapshot(step == Step::Backpack ? kBackpackId : kHandId).ScanStamp : 0;
+    Ask(now);
 }
 
-bool LootScanner::ReadPublished(std::unordered_map<std::string, InvSnapshot>& out, bool requireNew, uint64_t refusedStamp, uint64_t* scanStamp) {
+void LootScanner::Ask(Clock::time_point now) {
+    m_askedAt = now;
+    if (m_ctx) m_ctx->Inventory.Scan(m_step == Step::Backpack ? kBackpackId : kHandId);
+}
+
+void LootScanner::WatchHand(bool on) {
+    on = on && m_ctx && m_ctx->Inventory.ReadSnapshot(kHandId).Supported;
+    if (on == m_watchHand) return;
+    m_watchHand = on;
+    m_handKnown = false;
+    m_hand.clear();
+    if (m_step != Step::Idle) RequestNow();
+}
+
+// The host stamps a scan with its start on the steady clock, in milliseconds. The SDK promises only that
+// equal stamps mean one scan, so a stamp that is no recent time is not taken for one.
+ReadSpan LootScanner::SpanOf(uint64_t stamp, Clock::time_point from, Clock::time_point now) const {
+    const Clock::time_point at{std::chrono::milliseconds(stamp)};
+    if (stamp != 0 && at <= now && now - at < std::chrono::seconds(10)) return {at, at};
+    return {from, now};
+}
+
+bool LootScanner::ReadCurrent(std::unordered_map<std::string, InvSnapshot>& out, uint64_t* scanStamp) {
+    return ReadPublished(kBackpackId, out, false, scanStamp);
+}
+
+bool LootScanner::ReadPublished(int id, std::unordered_map<std::string, InvSnapshot>& out, bool requireNew, uint64_t* scanStamp) {
     if (!m_ctx) return false;
-    auto coherent = m_ctx->Inventory.ReadSnapshot(1);
+    auto coherent = m_ctx->Inventory.ReadSnapshot(id);
     std::vector<PluginSDK::Inventory> legacy;
     const PluginSDK::Inventory* player = nullptr;
     if (coherent.Supported) {
         if (!coherent.Ready || coherent.ScanStamp == 0 ||
             !m_hasExpectedArea || coherent.AreaChangeCounter != m_expectedAreaCounter ||
-            coherent.ScanStamp == refusedStamp ||
             (requireNew && coherent.ScanStamp == m_lastConsumedStamp)) return false;
         player = &coherent.Value;
     } else {
@@ -124,7 +179,7 @@ bool LootScanner::ReadPublished(std::unordered_map<std::string, InvSnapshot>& ou
         // metadata as a baseline. No separate readiness/GetAll race on new hosts.
         legacy = m_ctx->Inventory.GetAll();
         for (const auto& inv : legacy)
-            if (inv.InventoryId == 1) { player = &inv; break; }
+            if (inv.InventoryId == id) { player = &inv; break; }
         if (!player || player->Items.empty()) return false;
     }
     // Zero dimensions describe unloaded inventories. Grid.Valid describes panel

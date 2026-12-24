@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.4
+
+- A drop picked up right after you close a stash is counted: the counter sees that it vanished from the ground.
+- An item you still hold on the cursor when the stash closes is no longer counted as loot when you put it into the backpack later.
+- On a slow PC, a drop picked up just before you open a stash is counted.
+
 ## 1.1.3
 
 - Items you move between the backpack and a stash are no longer counted, wherever the stash stands: at the entrance of The Burning Monolith and the other pinnacle areas, in the Simulacrum, in a claimed hideout map. What you take out is not added to the loot, and loot you put away stays in the run's total instead of being subtracted. This works for your own stash and the guild stash.
