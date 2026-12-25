@@ -26,9 +26,10 @@ using FcText::I18n::TrF;
 using FcText::I18n::TrId;
 using FcText::Num;
 using FcText::Show;
-// "+12.50 chaos": the amount is formatted in code, the unit is the language's.
-std::string Money(double value, int currency) {
-    if (!std::isfinite(value)) return "--";
+// "+12.50 chaos": the amount is formatted in code, the unit is the language's. "--" for a value that has
+// no rate for the currency (Stats::HasRate).
+std::string Money(double value, int currency, bool rated = true) {
+    if (!rated || !std::isfinite(value)) return "--";
     const std::string amount = std::fabs(value) >= 10000000.0 ? FcFormat::Count(value, true)
                                                               : Num("%+.2f", value == 0 ? 0 : value);
     if (currency == 1) return TrF("stats_money_div", { { "value", amount } });
@@ -133,9 +134,8 @@ bool ResizeDown(const char* id, float& height, float minimum) {
     const float width = (std::max)(1.f, ImGui::GetContentRegionAvail().x);
     const float previous = height;
     ImGui::InvisibleButton(id, ImVec2(width, handleHeight));
-    // The handle sits inside a scrolling child, so the remaining content
-    // height can be zero even though the child can scroll further. Bound the
-    // user-controlled pane by the viewport instead of the current remainder.
+    // Bounded by the window, not by the room left: the handle stands in a scrolling child, where that can
+    // be zero although the child scrolls on.
     const float maximum = (std::max)(minimum, (std::max)(1600.f, ImGui::GetWindowSize().y * 2.f));
     if (ImGui::IsItemActive()) {
         height = std::clamp(height + ImGui::GetIO().MouseDelta.y, minimum, maximum);
@@ -222,9 +222,8 @@ void EndMetricLine(bool visible) {
     ImGui::EndChild(); ImGui::PopStyleVar();
 }
 float TableInnerWidth(float minimum) {
-    // Auto width follows the real viewport, including its vertical scrollbar.
-    // Passing the outer available width instead forces an empty gutter of
-    // horizontal scrolling. Retain an explicit minimum when space is tight.
+    // 0 = as wide as the view inside its vertical scrollbar. The available width given explicitly would
+    // add an empty strip of horizontal scrolling.
     return minimum + ImGui::GetStyle().ScrollbarSize <= ImGui::GetContentRegionAvail().x ? 0.f : minimum;
 }
 } // namespace
@@ -289,10 +288,10 @@ struct StatisticsView::State {
         const uint64_t z = d.zones ? d.zones->Revision() : 0;
         const int active = d.tracker->ActiveRunIndex();
         const int64_t nowMinute = period ? static_cast<int64_t>(std::time(nullptr)) / 60 : 0;
-        Stats::Currency next{currencyKind, d.prices ? d.prices->ExaltedInChaos() : 1.0,
-            d.prices ? d.prices->DivineInChaos() : 1.0};
-        // A failed placeholder discard can clear the active index while the
-        // history revision stays unchanged. Completed averages depend on both.
+        const auto rates = d.prices ? d.prices->CurrentRates() : PriceProvider::Rates{};
+        const Stats::Currency next{currencyKind, rates.exalted, rates.divine};
+        // The active index is compared, too: it can go while the history's revision stays (a discarded run
+        // the database could not delete), and the averages leave the active run out.
         if (!dirty && history == h && zonesRevision == z && minute == nowMinute && activeIndex == active &&
             currency.kind == next.kind && currency.exalted == next.exalted && currency.divine == next.divine) return;
         history = h; zonesRevision = z; minute = nowMinute; currency = next; activeIndex = active; dirty = false;
@@ -325,8 +324,8 @@ struct StatisticsView::State {
         const float periodWidth = ComboWidth(108, {Tr(kPeriodKeys[0]), Tr(kPeriodKeys[1]), Tr(kPeriodKeys[2])});
         const float currencyWidth = ComboWidth(104, {Tr(FcText::kCurrencyKeys[0]), Tr(FcText::kCurrencyKeys[1]), Tr(FcText::kCurrencyKeys[2])});
         const float newWidth = (std::max)(120.f, std::ceil(ImGui::CalcTextSize(Tr("stats_new_session")).x + 2 * ImGui::GetStyle().FramePadding.x) + 1);
-        // EndGroup/SameLine carries the last framed widget's text baseline.
-        // Give every label the same frame-height band, including the first one.
+        // EndGroup and SameLine hand on the text baseline of the last framed widget: every label is aligned
+        // to it, the first one included.
         ImGui::BeginGroup(); ImGui::AlignTextToFramePadding(); ImGui::TextDisabled("%s", Tr("stats_label_session")); ImGui::SetNextItemWidth(sessionWidth);
         if (ImGui::BeginCombo("##StatsSession", preview.c_str())) {
             if (ImGui::Selectable(TrId("stats_session_all"), sessionMode == 0)) { sessionMode = 0; dirty = true; }
@@ -361,8 +360,7 @@ struct StatisticsView::State {
         ImGui::Separator();
     }
     // A delete question is asked where its button is (Confirm): under the run's summary line,
-    // or in the sidebar's history block. It used to be one line at the top of the tab, far from
-    // the sidebar's buttons, so a click there seemed to do nothing.
+    // or in the sidebar's history block. Anywhere else a click on the button seems to do nothing.
     std::string Question(const Request& request) const {
         return request.action == Action::DeleteSession
             ? TrF("stats_confirm_delete_session", { { "id", std::to_string(request.session) } })
@@ -389,6 +387,9 @@ struct StatisticsView::State {
     // The same run: by its database id, or (not saved yet) by its place in an unchanged history.
     static bool SameRun(const Selection& a, const Selection& b) {
         return a.id > 0 ? a.id == b.id : (b.id == 0 && a.index == b.index && a.structure == b.structure);
+    }
+    std::string RunMoney(const MapRun& run) const {
+        return Money(Stats::RunValue(run, currency), currency.kind, Stats::HasRate(run, currency));
     }
     std::string CategoryName(const SettingsDeps& d, const Stats::Category& item) const {
         return CategoryText(d, item.key);
@@ -451,7 +452,7 @@ struct StatisticsView::State {
             while (clipper.Step()) for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
                 const auto& item = snapshot.categories[categoryRows[static_cast<size_t>(row)]];
                 const std::string footer = TrF("stats_category_runs", { { "count", std::to_string(item.summary.runs) } }) + "  |  " +
-                    TrF("stats_category_per_run", { { "value", Money(item.summary.AverageValue(), currency.kind) } });
+                    TrF("stats_category_per_run", { { "value", Money(item.summary.AverageValue(), currency.kind, item.summary.rated) } });
                 CategoryRow(CategoryName(d, item) + "###StatsCategory:" + item.key, footer, category == item.key);
                 if (ImGui::IsItemClicked()) clicked = item.key;
                 Tip(Tr("stats_category_tip"));
@@ -472,7 +473,7 @@ struct StatisticsView::State {
             Ask({Action::DeleteArchived, {}, -1, Key("stats_confirm_delete_archived")});
         ImGui::EndDisabled();
         // The archive holds only the runs of sessions "New session" closed: with none yet the
-        // button is off, and says why (a user read the grey button as broken, 2026-12-01).
+        // button is off, and says why (a grey button alone was taken for a broken one).
         Tip(hasArchived ? Tr("stats_delete_all_archived_tip") : Tr("stats_no_archive_tip"));
         if (!hasArchived) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
@@ -485,8 +486,8 @@ struct StatisticsView::State {
         ImGui::TextWrapped("%s", title.c_str());
         const auto& sum = snapshot.summary;
         static constexpr const char* labels[] = {Key("stats_card_runs"), Key("stats_card_profit"), Key("stats_card_avg"), Key("stats_card_rate")};
-        const std::array<std::string, 4> values = {std::to_string(sum.runs), Money(sum.value, currency.kind),
-            sum.completedRuns ? Money(sum.AverageValue(), currency.kind) : "--", Money(sum.PerHour(), currency.kind)};
+        const std::array<std::string, 4> values = {std::to_string(sum.runs), Money(sum.value, currency.kind, sum.rated),
+            Money(sum.AverageValue(), currency.kind, sum.rated && sum.completedRuns), Money(sum.PerHour(), currency.kind, sum.rated)};
         const std::array<std::string, 4> footers = {TrF("stats_card_runs_footer", { { "completed", std::to_string(sum.completedRuns) },
             { "live", std::to_string(sum.runs - sum.completedRuns) } }), Tr("stats_card_profit_footer"),
             Tr("stats_card_avg_footer"), Tr("stats_card_rate_footer")};
@@ -510,8 +511,8 @@ struct StatisticsView::State {
         const std::string goldText = TrF("stats_metric_gold", { { "count", FcFormat::Count(static_cast<double>(sum.gold)) } });
         const std::string hiveText = TrF("stats_metric_hiveblood", { { "count", FcFormat::Count(static_cast<double>(sum.hiveblood)) } });
         const std::string beaconText = TrF("stats_metric_beacons", { { "count", FcFormat::Count(static_cast<double>(sum.beacons)) } });
-        const std::string bestText = TrF("stats_metric_best", { { "value", sum.completedRuns ? Money(sum.bestValue, currency.kind) : std::string("--") } });
-        const std::string worstText = TrF("stats_metric_worst", { { "value", sum.completedRuns ? Money(sum.worstValue, currency.kind) : std::string("--") } });
+        const std::string bestText = TrF("stats_metric_best", { { "value", Money(sum.bestValue, currency.kind, sum.rated && sum.completedRuns) } });
+        const std::string worstText = TrF("stats_metric_worst", { { "value", Money(sum.worstValue, currency.kind, sum.rated && sum.completedRuns) } });
         const float iconSize = (std::max)(12.f, ImGui::GetTextLineHeight() * .9f);
         const float killWidth = 5.f * (iconSize + ImGui::CalcTextSize("999K").x + 8.f);
         const float trendWidth = ImGui::GetFrameHeight() + ImGui::CalcTextSize(Tr("stats_recent_runs")).x + ImGui::GetStyle().ItemSpacing.x;
@@ -527,11 +528,13 @@ struct StatisticsView::State {
             ImGui::TextUnformatted(timeText.c_str()); separator();
             ImGui::TextDisabled("%s", Tr("stats_metric_kills")); ImGui::SameLine(0, 4); DrawKillIcons(d, sum.kills); separator();
             ImGui::TextUnformatted(goldText.c_str()); separator(); ImGui::TextUnformatted(hiveText.c_str()); separator();
-            ImGui::TextUnformatted(beaconText.c_str()); separator(); ImGui::TextUnformatted(bestText.c_str());
-            separator(); ImGui::TextUnformatted(worstText.c_str()); ImGui::SameLine(0, 12);
-            ImGui::Checkbox(TrId("stats_recent_runs"), &showTrend);
+            // Each tip on its own item: one on the whole line would join the tips of the items in it.
+            ImGui::TextUnformatted(beaconText.c_str()); separator();
+            ImGui::TextUnformatted(bestText.c_str()); Tip(Tr("stats_best_worst_tip")); separator();
+            ImGui::TextUnformatted(worstText.c_str()); Tip(Tr("stats_best_worst_tip")); ImGui::SameLine(0, 12);
+            ImGui::Checkbox(TrId("stats_recent_runs"), &showTrend); Tip(Tr("stats_trend_tip"));
         }
-        EndMetricLine(metricsVisible); Tip(Tr("stats_best_worst_tip"));
+        EndMetricLine(metricsVisible);
         if (sum.invalidValues) {
             ImGui::PushStyleColor(ImGuiCol_Text, FcTheme::kLoss);
             ImGui::TextWrapped("%s", TrF("stats_invalid_values", { { "count", std::to_string(sum.invalidValues) } }).c_str());
@@ -570,7 +573,7 @@ struct StatisticsView::State {
             const size_t offset = (std::min)(recent.size() - 1, static_cast<size_t>((ImGui::GetIO().MousePos.x - origin.x) / barWidth));
             const auto& run = runs[recent[offset]];
             ImGui::BeginTooltip(); ImGui::Text("%s - %s", Date(run).c_str(), MapName(d, run).c_str());
-            ImGui::TextUnformatted(Money(Stats::RunValue(run, currency), currency.kind).c_str()); ImGui::EndTooltip();
+            ImGui::TextUnformatted(RunMoney(run).c_str()); ImGui::EndTooltip();
             if (ImGui::IsMouseClicked(0)) Select(recent[offset], d);
         }
     }
@@ -620,9 +623,9 @@ struct StatisticsView::State {
                 const bool live = d.tracker->ActiveRunIndex() >= 0 && index == static_cast<size_t>(d.tracker->ActiveRunIndex());
                 if (live) { ImGui::TextColored(FcTheme::kXp, "%s", Tr(Status(d, index))); ImGui::SameLine(); }
                 ImGui::TextUnformatted(MapName(d, run).c_str()); Tip(run.mapName.c_str());
-                ImGui::TableNextColumn(); ImGui::TextColored(ValueColor(Stats::RunValue(run, currency)), "%s", Money(Stats::RunValue(run, currency), currency.kind).c_str());
+                ImGui::TableNextColumn(); ImGui::TextColored(ValueColor(Stats::RunValue(run, currency)), "%s", RunMoney(run).c_str());
                 ImGui::TableNextColumn(); ImGui::TextUnformatted(FcFormat::Duration(run.durationSec, true).c_str());
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(Money(Stats::RunRate(run, currency), currency.kind).c_str());
+                ImGui::TableNextColumn(); ImGui::TextUnformatted(Money(Stats::RunRate(run, currency), currency.kind, Stats::HasRate(run, currency)).c_str());
                 ImGui::TableNextColumn();
                 const auto killCell = KillCell(run);
                 ImGui::TextUnformatted(killCell.c_str()); Tip(KillBreakdown(run.KillsByRarity()).c_str());
@@ -658,7 +661,7 @@ struct StatisticsView::State {
                 }
                 ImGui::TextUnformatted(item.name.c_str()); Tip(item.name.c_str());
                 ImGui::TableNextColumn(); ImGui::Text("%lld", static_cast<long long>(item.stack));
-                ImGui::TableNextColumn(); ImGui::TextColored(ValueColor(item.value), "%s", Money(item.value, currency.kind).c_str());
+                ImGui::TableNextColumn(); ImGui::TextColored(ValueColor(item.value), "%s", Money(item.value, currency.kind, item.rated).c_str());
             }
             ImGui::EndTable();
         }
@@ -670,7 +673,7 @@ struct StatisticsView::State {
         const auto& run = runs[selected.index];
         ImGui::SeparatorText(Tr("stats_run_details"));
         const auto& name = MapName(d, run);
-        const std::string profit = Money(Stats::RunValue(run, currency), currency.kind);
+        const std::string profit = RunMoney(run);
         const std::string duration = TrF("stats_run_duration", { { "time", FcFormat::Duration(run.durationSec, true) } });
         const auto resourcesLine = [](const std::string& gold, const std::string& hiveblood, const std::string& beacons) {
             return TrF("stats_metric_gold", { { "count", gold } }) + " | " + TrF("stats_metric_hiveblood", { { "count", hiveblood } }) +
@@ -703,9 +706,9 @@ struct StatisticsView::State {
             if (ImGui::SmallButton(TrId("stats_delete_run")))
                 Ask({Action::DeleteRun, selected, -1, Key("stats_confirm_delete_run")});
             ImGui::EndDisabled();
+            if (active) Tip(Tr("stats_active_run_tip"));
         }
         EndMetricLine(summaryVisible);
-        if (active) Tip(Tr("stats_active_run_tip"));
         // The run's question sits under its summary line; another run selected drops it.
         if (pending.action == Action::DeleteRun) {
             if (SameRun(pending.run, selected)) Confirm(false);
@@ -730,7 +733,6 @@ struct StatisticsView::State {
     }
     void Content(const SettingsDeps& d) {
         Overview(d);
-        Tip(Tr("stats_trend_tip"));
         Trend(d);
         if (ImGui::BeginTabBar("##StatsViews")) {
             if (ImGui::BeginTabItem(TrId("stats_tab_map_runs"))) { RunTable(d); Details(d); ImGui::EndTabItem(); }
@@ -795,8 +797,7 @@ void StatisticsView::Draw(const SettingsDeps& d) {
         ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_AlwaysVerticalScrollbar)) state.Content(d);
     ImGui::EndChild(); ImGui::PopID();
     ImGui::PopStyleVar(2); ImGui::EndGroup();
-    // No history pointers survive drawing. Confirmation resolves the stable ID
-    // against the latest tracker vector before any erase/archive/reset occurs.
-    if (saveCurrency && d.settings) { d.settings->overlayCurrency = state.currencyKind; SaveSettings(d.dir, *d.settings); }
+    // Applied after everything is drawn: it changes the tracker's history, which the drawing refers to.
+    if (saveCurrency && d.settings) { d.settings->overlayCurrency = state.currencyKind; d.SettingsChanged(); }
     state.Apply(d);
 }

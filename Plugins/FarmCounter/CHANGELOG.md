@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.5
+
+- Drops picked up right before you take a portal, or right after you come back to the map, are counted, and nothing is counted twice after a return.
+- The map and session timers stop in the Esc menu of Path of Exile 2 1.0.
+- The overlay and Statistics show the same values. Without price data they show -- instead of a wrong amount.
+- Settings, custom prices, zone names and the history survive a full disk or a file another program holds. A damaged file is read from its backup.
+- Saved runs keep their loot icons when the program's folder is moved.
+- Less work in maps without the beacon counter and beside many monsters.
+
 ## 1.1.4
 
 - A drop picked up right after you close a stash is counted: the counter sees that it vanished from the ground.

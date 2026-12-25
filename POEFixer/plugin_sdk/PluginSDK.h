@@ -1,35 +1,30 @@
-// PluginSDK.h — C++ wrapper for writing POEFixer plugins (SDK v6).
+// PluginSDK.h: the C++ wrapper for writing POEFixer plugins (SDK v6).
 //
 // Writing a plugin:
 //   1. Subclass PluginSDK::Plugin, implement GetName() plus the hooks you need
 //      (OnEnable / DrawUI / DrawSettings / SaveSettings).
 //   2. Export a factory + deleter from your DLL:
-//        extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin()            { return new MyPlugin(); }
-//        extern "C" PLUGIN_API void               DestroyPlugin(Plugin* p)  { delete p; }
+//        extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin()                       { return new MyPlugin(); }
+//        extern "C" PLUGIN_API void               DestroyPlugin(PluginSDK::Plugin* p)  { delete p; }
 //      (PluginSDK_AttachHost is emitted for you when PLUGIN_EXPORTS is defined.)
-//   2b. Describe the plugin ONCE, in one .cpp, after including imgui.h and this
-//      header, at global scope, string literals only, one argument per line
-//      (the publish tool reads it):
+//   3. Describe the plugin ONCE, in one .cpp, after including imgui.h and this header, at global
+//      scope, string literals only, one argument per line (the publish tool reads it):
 //        POEFIXER_PLUGIN_INFO(
 //            "MyPlugin",                        // id = folder name = DLL name, [A-Za-z0-9_]
 //            "My Plugin",                       // display name (UTF-8)
 //            "1.0.0",                           // X.Y.Z: X 1-3 digits, Y and Z one digit
 //            "Your Name",                       // author (UTF-8)
 //            "One short sentence: what a player gets from it.")   // <= 200 bytes
-//      It emits the PluginSDK_GetInfo export the host checks BEFORE CreatePlugin
-//      (and fills ImGui's word-wrap tables in the plugin's own ImGui copy at load);
-//      a DLL without it is refused as built for an older POE2Fixer. The plugin
-//      itself may call PluginSDK_GetInfo() (e.g. to show its own version).
-//      For a consistent settings look, see PluginUi.h (cards, label columns, tips).
-//      For your texts in the program's language, see PluginI18n.h (lang/<code>.json, I18n::Tr).
-//   3. Build as an x64 DLL with PLUGIN_EXPORTS defined; drop it in Plugins/<Name>/.
+//      The host checks the export this emits BEFORE CreatePlugin; a DLL without it is refused.
+//   4. Build as an x64 DLL with PLUGIN_EXPORTS defined; drop it in Plugins/<Name>/.
+//   See also PluginUi.h (a consistent settings look), PluginI18n.h (texts in the program's language)
+//   and PluginInfoWindow.h (a small window with the host's gear menu).
 //
 // Inside the plugin, reach the host through ctx(): ctx()->Game.GetSnapshot(),
-// ctx()->Entities.Enumerate(...), etc. Returned values are per-call copies and
-// their std::string fields are already materialized (safe to keep). To draw,
-// set ImGui's context from ctx()->ImGuiContext at every entry point that draws:
-// DrawUI and DrawSettings may run in two different contexts (see
-// PluginSDK_BindImGui below).
+// ctx()->Entities.Enumerate(...), etc. Returned values are copies with their std::string fields
+// already filled, safe to keep (the one exception: Inventory.GetName). To draw, set ImGui's context
+// from ctx()->ImGuiContext at every entry point that draws: DrawUI and DrawSettings may run in two
+// different contexts (see PluginSDK_BindImGui below).
 #pragma once
 
 #include "PluginAbi.h"
@@ -41,6 +36,8 @@
 #include <optional>
 #include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <utility>
 #include <filesystem>
 #include <Windows.h>
@@ -52,9 +49,7 @@
     #define PLUGIN_API __declspec(dllimport)
 #endif
 
-// ---------------------------------------------------------------------------
-// Plugin info (POEFIXER_PLUGIN_INFO) — see PluginInfoAbi in PluginAbi.h.
-// ---------------------------------------------------------------------------
+// The info block (POEFIXER_PLUGIN_INFO); see PluginInfoAbi in PluginAbi.h.
 namespace PluginSDK::detail {
 
 constexpr bool IsAsciiDigit(char c) { return c >= '0' && c <= '9'; }
@@ -109,8 +104,7 @@ inline constexpr int IMGUI_VERSION_NUM = 0;
 // plugin code can read its own info (PluginSDK_GetInfo()->version).
 extern "C" PLUGIN_API const PluginInfoAbi* PluginSDK_GetInfo();
 
-// Use exactly once per plugin, at global scope in one .cpp, after including
-// imgui.h and PluginSDK.h. String literals only, one argument per line.
+// Exactly once per plugin (step 3 at the top of this file).
 #define POEFIXER_PLUGIN_INFO(PLUGIN_ID, PLUGIN_NAME, PLUGIN_VERSION, PLUGIN_AUTHOR, PLUGIN_DESCRIPTION)    \
     static_assert(::PluginSDK::detail::IsValidPluginId("" PLUGIN_ID),                                     \
         "POEFIXER_PLUGIN_INFO: the id must be 1-64 characters of A-Z, a-z, 0-9 and _ "                   \
@@ -268,27 +262,43 @@ class SekhemaService;
 class Plugin;
 struct Context;
 
-// Copy a host-owned string/wstring (by address) into an owned value. The
-// wrapper structs below call these for you, so their std::string fields are
-// already resolved and safe to keep past the call.
+namespace detail {
+// One text through the host's query-then-fill getters: call(buffer, units) answers the text's size
+// with its NUL and fills the buffer only when all of it fits (PluginAbi.h). A text of up to 255
+// units, nearly every one, takes a single call. A text read live from the game may change between
+// two calls, so only the last answer counts: one that still does not fit after three more calls
+// reads as empty, never cut or padded.
+template <typename Char, typename Call>
+std::basic_string<Char> ReadHostText(Call&& call) {
+    constexpr size_t kStackUnits = 256;
+    Char stack[kStackUnits];   // not zeroed: only what the host wrote is read
+    size_t size = call(stack, kStackUnits);
+    if (size <= 1) return {};
+    if (size <= kStackUnits) return std::basic_string<Char>(stack, size - 1);
+    std::basic_string<Char> text;
+    for (int round = 0; round < 3; ++round) {
+        text.resize(size);
+        const size_t again = call(text.data(), size);
+        if (again <= 1) return {};
+        if (again <= size) {
+            text.resize(again - 1);
+            return text;
+        }
+        size = again;
+    }
+    return {};
+}
+} // namespace detail
+
+// Copy a host-owned string/wstring (by address) into an owned value.
 inline std::string FetchString(uintptr_t addr, const HostAbi* abi) {
     if (!addr || !abi || !abi->memory.read_string) return {};
-    size_t needed = abi->memory.read_string(addr, nullptr, 0);
-    if (needed <= 1) return {};
-    std::string s;
-    s.resize(needed - 1);
-    abi->memory.read_string(addr, s.data(), needed);
-    return s;
+    return detail::ReadHostText<char>([&](char* buf, size_t size) { return abi->memory.read_string(addr, buf, size); });
 }
 
 inline std::wstring FetchWString(uintptr_t addr, const HostAbi* abi) {
     if (!addr || !abi || !abi->memory.read_wstring) return {};
-    size_t needed = abi->memory.read_wstring(addr, nullptr, 0);
-    if (needed <= 1) return {};
-    std::wstring s;
-    s.resize(needed - 1);
-    abi->memory.read_wstring(addr, s.data(), needed);
-    return s;
+    return detail::ReadHostText<wchar_t>([&](wchar_t* buf, size_t size) { return abi->memory.read_wstring(addr, buf, size); });
 }
 
 // Like FetchWString but narrows to std::string. Intended for ASCII-only internal
@@ -302,11 +312,8 @@ inline std::string FetchWStringNarrow(uintptr_t addr, const HostAbi* abi) {
     return s;
 }
 
-// ---------------------------------------------------------------------------
-// Owned views of the ABI PODs. Each ::FromAbi() copies out of the host struct
-// and resolves string addresses, so instances are self-contained and safe to
-// store. Field meanings match the matching *Abi struct in PluginAbi.h.
-// ---------------------------------------------------------------------------
+// Owned views of the ABI PODs. Each ::FromAbi() copies the host struct and resolves its string
+// addresses, so an instance is safe to store. Field meanings: the matching *Abi struct in PluginAbi.h.
 
 struct Vital {
     int   Current = 0;
@@ -523,7 +530,7 @@ struct TriggerableBlockage {
 };
 
 struct MinimapIcon {
-    uintptr_t DatRowAddress = 0;
+    uintptr_t DatRowAddress = 0;   // GAME address; its first 8 bytes point to the icon's UTF-16 path (Memory.ReadWString)
     bool      Valid = false;
 
     static MinimapIcon FromAbi(const MinimapIconAbi& a) {
@@ -549,7 +556,7 @@ struct StateMachine {
 };
 
 struct Base {
-    std::string BaseTypeName;   // localized display name, UTF-8 (host 347+; '?' per non-ASCII char before)
+    std::string BaseTypeName;   // localized display name, UTF-8 (host 347+)
     uint8_t     Width = 0;
     uint8_t     Height = 0;
     bool        Valid = false;
@@ -608,8 +615,7 @@ struct Stats {
     }
 };
 
-// Animation state only. For a unit's current action (casting/target cell) use
-// ComponentsService::ReadActorAction instead.
+// Animation state only; a unit's current action is ComponentsService::ReadActorAction.
 struct Actor {
     std::string AnimationName;
     int         AnimationId = 0;
@@ -721,10 +727,8 @@ struct ActiveSkill {
     uintptr_t GrantedEffectStatSetsPerLevelAddr = 0;
     uintptr_t SkillDetailsAddr = 0;
 
-    // Visible-bar placement (host-decoded). SkillSlotIndex = 0-based bar slot, or
-    // -1 when the skill is not a directly-socketed skill on the main bar. For each
-    // slot i, the unique skill with IsOnSkillBar && SkillSlotIndex == i is the
-    // icon drawn there (e.g. to overlay its DPS). 0 if the host predates this field.
+    // Place on the visible main skill bar (0-based); -1 when the skill is not socketed on that bar
+    // directly. At most one skill answers each slot: the one whose icon is drawn there.
     int  SkillSlotIndex = -1;
     bool IsOnSkillBar   = false;
 
@@ -778,7 +782,7 @@ struct Mod {
     std::string Name;          // the first stat key (an ASCII id, not display text)
     std::string StatKey;
     std::string AffixName;     // localized affix name ("of the Ox"), UTF-8 (host 347+)
-    std::string Id;            // Mods.dat Id (disambiguates shared stat keys); "" if host predates this field
+    std::string Id;            // Mods.dat Id: match on it, many mods share a stat key
     uint32_t    Hash32 = 0;    // Mods.dat HASH32 catalog key
     int   GenerationType = 0;
     float Value0 = 0.f;
@@ -807,6 +811,7 @@ struct ItemMods {
     int CraftedModCount = 0;
     bool IsIdentified = false;
     bool IsCorrupted = false;
+    // The next four: always false on an older host (ComponentsService::ReadMods has them there).
     bool IsSplit = false;
     bool IsMirrored = false;
     bool IsRelic = false;
@@ -819,9 +824,8 @@ struct ItemMods {
     bool Valid = false;
 };
 
-// One monster modifier from an ObjectMagicProperties component
-// (ComponentsService::EnumerateMonsterMods). Match on Id (most stable),
-// Metadata, or a hash. Metadata is empty for non-monster mods.
+// One monster modifier (ComponentsService::EnumerateMonsterMods). Match on Id (most stable),
+// Metadata, or a hash. Metadata is empty for a mod that is no monster mod.
 struct MonsterMod {
     std::string Id;        // Mods.dat Id, e.g. "MonsterAbyssLightlessFaction1"
     std::string Name;      // Mods.dat Name (display), e.g. "Abyssal"; localized UTF-8 (host 347+)
@@ -842,12 +846,9 @@ struct MonsterMod {
     }
 };
 
-// A ground effect read from a VisibleServerGroundEffect entity's "GroundEffect"
-// component (ComponentsService::ReadGroundEffect, by ENTITY address). Lets a
-// plugin tell apart the many same-pathed ground effects and draw an accurate
-// world-space area. Match on TypeId — the stable, patch-independent key. The
-// entity's world position comes from the entity itself (Entity / Positioned /
-// Render), so it is not duplicated here.
+// A ground effect read from a VisibleServerGroundEffect entity (ComponentsService::ReadGroundEffect).
+// Match on TypeId, which tells apart the many effects that share one path and survives patches. The
+// position is the entity's own.
 struct GroundEffect {
     bool        Valid = false;
     std::string TypeId;        // groundeffecttypes.Id — the stable key, e.g. "ShockedGround"
@@ -886,7 +887,7 @@ struct UiElement {
     uint8_t   ScaleIndex = 0;
     bool      IsVisible = false;
     bool      HasPositionModifier = false;
-    uintptr_t StringIdAddress = 0;
+    uintptr_t StringIdAddress = 0;   // GAME address of the text's std::wstring (Memory.ReadStdWString); or call GetText
     bool      Valid = false;
 
     static UiElement FromAbi(const UiElementAbi& a) {
@@ -1000,10 +1001,8 @@ struct TgtLocation {
     }
 };
 
-// One generated room of the current area (TerrainService::GetAreaRooms): the
-// AreaGraph rooms the host Radar matches its room targets (room_targets.json
-// RoomPattern) against. Grid units are the ones the walkable grid, IsWalkable
-// and entity grid positions use.
+// One generated room of the current area (TerrainService::GetAreaRooms), as the host Radar matches its
+// room targets against. Grid units are those of the walkable grid and of entity grid positions.
 struct AreaRoom {
     std::string Name;            // room resource path, UTF-8, e.g.
                                  // "Metadata/Terrain/Gallows/Act1/1_11/Rooms/Ritual_02.arm"
@@ -1160,6 +1159,9 @@ struct StashTabList {
     bool IsOpen() const { return Status >= 0; }
 };
 
+// One item of a listing or snapshot. Rarity, ItemLevel, RequiredLevel, IsIdentified, IsCorrupted and
+// CraftedModCount are ALWAYS 0 / false here, which keeps a scan cheap: read them per item with
+// InventoryService::ReadItemRarity / ReadItemMods(Address).
 struct InventoryItem {
     uintptr_t Address = 0;
     int       SlotX = 0;
@@ -1175,9 +1177,9 @@ struct InventoryItem {
     bool      IsCurrency = false;
     int       CraftedModCount = 0;
     std::string Path;          // Metadata/Items/... (ASCII id)
-    // Localized display names in the game client's language, UTF-8 (host 347+;
-    // older hosts turned every non-ASCII character into '?'). An unidentified
-    // unique is named from its art in English (price-database name).
+    // Localized display names in the game client's language, UTF-8 (host 347+). An unidentified
+    // unique is named from its art, in English (the price database's name). UniqueName also holds an
+    // identified rare's random name: a name there is no sign of a unique.
     std::string BaseTypeName;
     std::string UniqueName;
 
@@ -1297,7 +1299,7 @@ struct Inventory {
     int       InventoryId = 0;
     int       TotalBoxesX = 0;
     int       TotalBoxesY = 0;
-    int       ServerRequestCounter = 0;
+    int       ServerRequestCounter = 0;   // the game's change counter of the inventory; 0 on hosts up to desktop 425
     uintptr_t Address = 0;
     InventoryGrid Grid;
     std::vector<InventoryItem> Items;
@@ -1317,22 +1319,19 @@ struct Inventory {
     }
 };
 
-// Supported=false means an older host omitted the optional callback. Ready=false
-// means there is no usable scan yet; an empty Items vector is authoritative only
-// when Ready=true. ScanStamp identifies the actual scan, not this API invocation.
+// Supported == false: a host older than this call. Ready == false: no usable scan yet; an empty Items
+// vector means an empty inventory only with Ready. ScanStamp names the scan, not this call.
 struct InventorySnapshot {
     bool Supported = false;
     bool Ready = false;
     uint64_t ScanStamp = 0;
-    uint64_t AreaChangeCounter = 0; // correlate with the GameSnapshot used by the consumer
+    uint64_t AreaChangeCounter = 0; // the Snapshot::AreaChangeCounter of the area it was read in
     Inventory Value;
 };
 
-// The host-synthesized "currently open Guild Stash tab" inventory (see
-// PSDK_INVENTORY_ID_GUILD_STASH in PluginAbi.h). Present in GetAll()/Get()
-// only while the Guild Stash panel is open; its name is "GuildStash1". Use
-// these to separate guild storage from the player's own stash tabs before
-// depositing/withdrawing.
+// The open Guild Stash tab (PSDK_INVENTORY_ID_GUILD_STASH): in GetAll() / Get() only while the Guild
+// Stash panel is open. Separate guild storage from the player's own stash tabs with these before
+// depositing or withdrawing.
 inline bool IsGuildStashInventoryId(int inventoryId) {
     return inventoryId == PSDK_INVENTORY_ID_GUILD_STASH;
 }
@@ -1436,7 +1435,7 @@ struct Entity {
     float     ModelBoundsZ = 0;
     std::wstring Path;
     std::wstring PlayerName;
-    std::string  TgtPath;
+    std::string  TgtPath;   // unused: always empty
     int       CurrentHP = 0, MaxHP = 0;
     int       CurrentES = 0, MaxES = 0;
     bool      IsSleeping = false;
@@ -1480,8 +1479,8 @@ struct Entity {
     }
 };
 
-// One frame of world state from GameService::GetSnapshot(). Entities/inventories
-// /buffs are not inline — enumerate them through their services.
+// One frame of world state from GameService::GetSnapshot(), the entity list included. Inventories and
+// buffs come from their services.
 struct Snapshot {
     GameState   State = GameState::NotLoaded;
     std::string CurrentAreaName;
@@ -1567,6 +1566,10 @@ struct ScreenSize {
 };
 
 // World/engine state and the per-frame snapshot. Reached as ctx()->Game.
+//
+// Here and in every service: a call on the HostAbi tail goes through m_host, never m_abi (the service
+// structs are frozen). The tail from get_prices_revision on is optional, so such a call reads its
+// pointer only when the host's size_bytes covers it, and a Has...() / Supported says so to the plugin.
 class GameService {
     const GameServiceAbi* m_abi = nullptr;
     const HostAbi*     m_host = nullptr;
@@ -1576,29 +1579,23 @@ public:
         m_host = host;
     }
 
-    // The optional filter affects only Entities; player/area data is retained.
-    // This is a wrapper-side optimization and requires no new host ABI entry.
+    // With entityType, Entities holds only that type (filtered before any string is copied); everything
+    // else is filled either way.
     Snapshot GetSnapshot(std::optional<EntityType> entityType = std::nullopt) const {
         SnapshotAbi raw{};
         if (m_abi && m_abi->get_snapshot) m_abi->get_snapshot(&raw);
         return Snapshot::FromAbi(raw, m_host, entityType);
     }
 
-    // Cheap area-change counter WITHOUT the per-entity enumeration that
-    // GetSnapshot() does in Snapshot::FromAbi. The host get_snapshot ABI fills
-    // only scalars (+ player/maps/vitals), so a plugin can detect area
-    // transitions every frame without paying the full-snapshot cost. Bumps on
-    // every area load (use it to re-arm per-area work).
+    // Moves on every area load: re-arm per-area work with it. Cheap enough for every frame, as it skips
+    // the entity list of GetSnapshot().
     uint64_t GetAreaChangeCounter() const {
         SnapshotAbi raw{};
         if (m_abi && m_abi->get_snapshot) m_abi->get_snapshot(&raw);
         return raw.area_change_counter;
     }
 
-    // Cheap town/hideout flag WITHOUT the per-entity enumeration that GetSnapshot()
-    // does in Snapshot::FromAbi (same pattern as GetAreaChangeCounter — the raw ABI
-    // fill copies only scalars + player/maps/vitals). Use it to gate map-content
-    // overlays every frame. false when not in game.
+    // Town or hideout, to gate map overlays; false when not in game. As cheap as GetAreaChangeCounter().
     bool IsTownOrHideout() const {
         SnapshotAbi raw{};
         if (m_abi && m_abi->get_snapshot) m_abi->get_snapshot(&raw);
@@ -1626,23 +1623,20 @@ public:
         return s;
     }
 
-    // Character gold counter (the inventory gold amount). 0 when not in game.
-    // Sourced from the host's ServerData snapshot via the HostAbi tail.
+    // Character gold (the inventory gold amount). 0 when not in game.
     int GetGold() const {
         return (m_host && m_host->get_gold) ? m_host->get_gold() : 0;
     }
 
-    // Host Radar -> RuneShape "Show weights on map" toggle. Defaults to TRUE on
-    // hosts that predate the tail function (keeps legacy chip behaviour).
+    // The host's Radar -> RuneShape "Show weights on map" switch; true when the host cannot tell.
     bool RuneshapeWeightsShown() const {
         return !m_host || !m_host->get_runeshape_weights_shown ||
                m_host->get_runeshape_weights_shown() != 0;
     }
 
-    // Raw WorldArea id of the current zone (e.g. "Sanctum_1", "Sanctum_2_Foyer_1").
-    // Carries the Trial-of-the-Sekhemas floor number even when room content is
-    // hidden on the map. Empty on hosts that predate the tail function, off-trial,
-    // or when not in game.
+    // Raw WorldArea id of the current zone ("Sanctum_1", "Sanctum_2_Foyer_1"). It carries the
+    // Trial-of-the-Sekhemas floor number also when room content is hidden on the map. Empty when not in
+    // game.
     std::string GetAreaId() const {
         if (!m_host || !m_host->get_area_id) return std::string();
         char buf[128];
@@ -1650,36 +1644,22 @@ public:
         return (n > 0) ? std::string(buf, static_cast<size_t>(n)) : std::string();
     }
 
-    // Genesis-tree (Hiveblood) resource counter. Returns true and writes `out`
-    // when the host's pattern-anchored chain resolves; false when not in game,
-    // the chain is broken, or the host predates the tail function (`out`
-    // untouched on false). Routed via the HostAbi TOP-LEVEL pointer
-    // (m_host->get_hiveblood), NOT a GameServiceAbi member (m_abi->) — the
-    // append-only tail keeps GameServiceAbi's layout frozen for already-compiled
-    // plugins (same asymmetry as GetGold / GetAreaId).
+    // Genesis-tree (Hiveblood) resource counter. False (out untouched) when it is not available.
     bool GetHiveblood(int32_t& out) const {
         return m_host && m_host->get_hiveblood && m_host->get_hiveblood(&out) != 0;
     }
 
-    // One rendered area/map modifier line. statRowIndex is the game's runtime
-    // stat key (Stats.dat row index + 1, the numbering EnumerateSkillStats uses);
-    // it moves when a patch inserts Stats.dat rows. statId is the Stats.dat Id
-    // ("map_item_drop_rarity_+%"), a string that stays the same from patch to
-    // patch: match on it. Text and Id come from the same row of the host's
-    // map-mod table, so after a patch that inserts Stats.dat rows both are right
-    // once the host is updated for it. statId is empty on a host older than the
-    // enumerate_area_mods_ex tail.
+    // One rendered area/map modifier line. Match on statId, the Stats.dat Id ("map_item_drop_rarity_+%"),
+    // which stays the same from patch to patch; it is empty on a host without enumerate_area_mods_ex.
+    // statRowIndex is the runtime stat key (Stats.dat row index + 1, as in EnumerateSkillStats) and moves
+    // when a patch inserts rows.
     struct AreaMod { uint32_t statRowIndex = 0; int32_t value = 0; std::string text; std::string statId; };
 
-    // Area/map modifiers — the rendered area-info panel lines ("27% increased
-    // Rarity of Items found in this Area"), in panel order. Empty outside a map
-    // or on a host that predates the tail function. Routed via the HostAbi
-    // top-level pointers (append-only tail; not GameServiceAbi members).
+    // Area/map modifiers: the lines of the in-game area panel ("27% increased Rarity of Items found in
+    // this Area"), in panel order. Empty outside a map.
     std::vector<AreaMod> GetAreaMods() const {
         std::vector<AreaMod> out;
         if (!m_host) return out;
-        // Optional tail with the Stats.dat Id: read the pointer only when the
-        // host's HostAbi covers it, else fall back to the older call below.
         if (m_host->size_bytes >= offsetof(HostAbi, enumerate_area_mods_ex) +
                 sizeof(m_host->enumerate_area_mods_ex) && m_host->enumerate_area_mods_ex) {
             m_host->enumerate_area_mods_ex(
@@ -1702,10 +1682,7 @@ public:
         return out;
     }
 
-    // ---- Optional tail (desktop 365+): stash objects, stash tabs, host automation.
-    // These live on the HostAbi tail, so they are reached through m_host (never
-    // m_abi: GameServiceAbi is frozen), and each pointer is read only when the
-    // host's HostAbi covers it (size_bytes); the Has*() checks say so up front.
+    // Desktop 365+: stash objects, stash tabs, host automation.
 
     bool HasStashObjects() const {
         return m_host && m_host->size_bytes >= offsetof(HostAbi, enumerate_stash_objects) +
@@ -1768,8 +1745,9 @@ public:
     }
 };
 
-// Enumerate / look up entities; Watch() keeps a component map fresh across
-// frames. Reached as ctx()->Entities.
+// Enumerate / look up entities. Watch() only marks an id until the game detaches: IsWatched() then says
+// whether that entity has been seen in the area. GetWatchedComponents() answers for every entity of the
+// current list, watched or not. Reached as ctx()->Entities.
 class EntitiesService {
     const EntitiesServiceAbi* m_abi = nullptr;
     const HostAbi*         m_host = nullptr;
@@ -1962,8 +1940,8 @@ public:
         return {};
     }
 
-    // Movement route as grid waypoints. Pass the ENTITY address (Entity::Address),
-    // not a component address; empty if the unit isn't moving / not in the snapshot.
+    // Movement route as grid waypoints. Pass the ENTITY address (Entity::Address), not a component
+    // address; empty when the unit is not moving or not in the current entity list.
     std::vector<PathNode> ReadPathfinding(uintptr_t entityAddr) const {
         std::vector<PathNode> out;
         if (!m_host || !m_host->read_pathfinding || entityAddr == 0) return out;
@@ -2016,13 +1994,9 @@ public:
         return out;
     }
 
-    // Like EnumerateBuffs, but duplicate-named status effects are aggregated
-    // into ONE Buff whose Charges is the summed stack count, matching the
-    // in-game charge-stack icon. Example: Chayula breach charges are stored as
-    // N separate StatusEffect instances of Charges=1 — EnumerateBuffs returns N
-    // rows of "1", while this returns one row of "N". Single-instance buffs
-    // (power/frenzy charges) are identical to EnumerateBuffs. Returns empty if
-    // the host predates this API (it lives on the HostAbi tail; null-checked).
+    // EnumerateBuffs with effects of the same name merged into ONE Buff whose Charges is the count of
+    // the in-game icon. Chayula breach charges, for example, are N instances of Charges 1: EnumerateBuffs
+    // returns N rows, this one row of N. A buff with one instance reads the same either way.
     std::vector<Buff> EnumerateAggregatedBuffs(uintptr_t buffsAddr) const {
         std::vector<Buff> out;
         if (!m_host || !m_host->enumerate_buffs_aggregated) return out;
@@ -2053,29 +2027,22 @@ public:
         return out;
     }
 
-    // One evaluated skill stat (EnumerateSkillStats). StatId is the Stats.dat
-    // ROW INDEX + 1 (the game's runtime stat key — 0 is the "no stat"
-    // sentinel), ascending within a set. Values are raw int32; many are x100
-    // fixed-point. Useful runtime ids on PoE2 1.0 (they move with the game's
-    // Stats table; match them by Stats.dat Id): 690 = attacks/s*100,
-    // 691 = DPS*100, 694 = casts/s*100, 1964/1965 = avg damage per hit/use
-    // *100, 693 = base cast time ms, 2062 = "shows average damage instead of
-    // DPS" flag.
+    // One evaluated skill stat (EnumerateSkillStats). StatId is the game's runtime stat key, the
+    // Stats.dat ROW INDEX + 1, ascending within a set; it moves with the game's Stats table, so match it
+    // by Stats.dat Id. Values are raw int32, many x100 fixed-point. Useful ids on PoE2 1.0: 690 =
+    // attacks/s*100, 691 = DPS*100, 694 = casts/s*100, 1964/1965 = average damage per hit/use*100, 693 =
+    // base cast time ms, 2062 = "shows average damage instead of DPS" flag.
     struct SkillStatEntry {
         int SetIndex = 0;   // groups pairs into the skill's stat sets (emission order)
         int StatId   = 0;
         int Value    = 0;
     };
 
-    // Evaluated per-skill stat sets for ONE active skill. Pass
-    // ActiveSkill::SkillDetailsAddr from an EnumerateActiveSkills result of the
-    // SAME frame (skill addresses go stale across frames/area changes; a stale
-    // address safely returns empty). Works for any actor's skills — including
-    // minions, whose combat blocks carry real aps/dps values. NOTE: the
-    // DPS-family stats are VIRTUAL (engine compute callbacks) — they appear
-    // only where the game itself evaluated them (the character-sheet-selected
-    // skill, minion combat stats); absence means "not evaluated", not zero.
-    // Returns empty if the host predates this API (HostAbi tail; null-checked).
+    // The evaluated stat sets of ONE active skill of any actor, minions included. Pass
+    // ActiveSkill::SkillDetailsAddr of an EnumerateActiveSkills result of the SAME frame (it goes stale
+    // across frames and areas; a stale one returns empty). The game computes the DPS family only where it
+    // shows it (the skill selected on the character sheet, minion combat stats): absence means "not
+    // evaluated", not zero.
     std::vector<SkillStatEntry> EnumerateSkillStats(uintptr_t skillDetailsAddr) const {
         std::vector<SkillStatEntry> out;
         if (!m_host || !m_host->enumerate_skill_stats) return out;
@@ -2127,11 +2094,8 @@ public:
         return out;
     }
 
-    // Enumerate a monster's rolled mods from its ObjectMagicProperties
-    // component address (Entity::Components.OMP). Lets a plugin identify a
-    // monster's modifiers the instant it spawns — before any related buff is
-    // applied. Empty if the unit has no OMP component / no mods. Match on
-    // MonsterMod::Id (most stable), Metadata, or Hash16/Hash32.
+    // A monster's mods from its ObjectMagicProperties component (Entity::Components.OMP), readable the
+    // moment it spawns, before any buff they cause. Empty without that component or without mods.
     std::vector<MonsterMod> EnumerateMonsterMods(uintptr_t ompAddr) const {
         std::vector<MonsterMod> out;
         if (!m_host || !m_host->enumerate_monster_mods || ompAddr == 0) return out;
@@ -2194,12 +2158,8 @@ public:
         return c.Valid && c.IsOpened;
     }
 
-    // Read a ground effect from a VisibleServerGroundEffect entity. Pass the
-    // ENTITY address (Entity::Address), NOT a component address — the host
-    // resolves the "GroundEffect" component itself (it is not in the per-entity
-    // component-address table). Returns an invalid GroundEffect if the entity has
-    // no GroundEffect component, or if the host predates this API (it lives on
-    // the HostAbi tail and is null-checked). Distinguish effects via TypeId, e.g.
+    // Pass the ENTITY address (Entity::Address) of a VisibleServerGroundEffect, NOT a component address:
+    // the component is not in ComponentAddresses. Invalid when the entity has none. TypeId is e.g.
     // "ShockedGround" / "IgnitedGround" / "CausticCloud" / "ChilledGround".
     GroundEffect ReadGroundEffect(uintptr_t entityAddr) const {
         if (m_host && m_host->read_ground_effect && entityAddr != 0) {
@@ -2211,8 +2171,7 @@ public:
     }
 };
 
-// Inventories, their items, and item-detail lookups. Reached as ctx()->Inventory.
-// Item base defensive values (base, not the computed tooltip total).
+// Base defensive values of an item, not the computed tooltip total.
 struct ItemBaseStats {
     bool Valid = false;
     int Armour = 0, Evasion = 0, EnergyShield = 0, Ward = 0;
@@ -2329,6 +2288,7 @@ struct UnveilOptionList {
     std::vector<UnveilOption> Options;
 };
 
+// Inventories, their items, and item-detail lookups. Reached as ctx()->Inventory.
 class InventoryService {
     const InventoryServiceAbi* m_abi = nullptr;
     const HostAbi*          m_host = nullptr;
@@ -2345,8 +2305,8 @@ public:
     // THE way to refresh the merchant-shop tabs: call it every 250-1000 ms while you read them.
     // Scan(PSDK_INVENTORY_ID_MERCHANT_TAB_FIRST) tells the host a plugin wants the merchant tabs,
     // then Scan(-1) reads every loaded tab. A Scan(id) of one merchant id reads only that tab, and
-    // the other tabs drop out within 5 s; two scans in the same frame replace each other (the
-    // host keeps one pending scan request).
+    // the other tabs drop out within 5 s; on hosts before desktop 426 two scans in the same frame
+    // replace each other (those keep one pending scan request).
     void ScanMerchantTabs() const {
         Scan(PSDK_INVENTORY_ID_MERCHANT_TAB_FIRST);
         Scan(-1);
@@ -2354,8 +2314,6 @@ public:
 
     InventorySnapshot ReadSnapshot(int inventoryId) const {
         InventorySnapshot result;
-        // Do not inspect the tail pointer until its complete byte extent is
-        // present: an older plugin host may end immediately before this field.
         if (!m_host || m_host->size_bytes < offsetof(HostAbi, read_inventory_snapshot) +
                 sizeof(m_host->read_inventory_snapshot) || !m_host->read_inventory_snapshot)
             return result;
@@ -2368,8 +2326,7 @@ public:
             [](const InventoryItemAbi* item, void* userdata) -> int32_t {
                 auto* state = static_cast<Ctx*>(userdata);
                 if (!item) return 0;
-                // Copy strings synchronously while the host retains the exact
-                // publication that owns these item handles.
+                // Copy the strings now: they are valid during this callback only.
                 state->items.push_back(InventoryItem::FromAbi(*item, state->host));
                 return 1;
             }, &callback);
@@ -2425,6 +2382,8 @@ public:
         return out;
     }
 
+    // The pointer is valid until this thread's next GetName call: use it at once or copy it into a
+    // std::string.
     const char* GetName(int inventoryId) const {
         return (m_abi && m_abi->get_name) ? m_abi->get_name(inventoryId) : "";
     }
@@ -2440,32 +2399,23 @@ public:
     // Localized base type / unique name as UTF-8 (host 347+), like InventoryItem.
     std::string ReadItemBaseTypeName(uintptr_t entityAddr) const {
         if (!m_abi || !m_abi->read_item_base_type_name) return {};
-        size_t needed = m_abi->read_item_base_type_name(entityAddr, nullptr, 0);
-        if (needed <= 1) return {};
-        std::string s;
-        s.resize(needed - 1);
-        m_abi->read_item_base_type_name(entityAddr, s.data(), needed);
-        return s;
+        return detail::ReadHostText<char>([&](char* buf, size_t size) {
+            return m_abi->read_item_base_type_name(entityAddr, buf, size);
+        });
     }
 
     std::string ReadItemUniqueName(uintptr_t entityAddr) const {
         if (!m_abi || !m_abi->read_item_unique_name) return {};
-        size_t needed = m_abi->read_item_unique_name(entityAddr, nullptr, 0);
-        if (needed <= 1) return {};
-        std::string s;
-        s.resize(needed - 1);
-        m_abi->read_item_unique_name(entityAddr, s.data(), needed);
-        return s;
+        return detail::ReadHostText<char>([&](char* buf, size_t size) {
+            return m_abi->read_item_unique_name(entityAddr, buf, size);
+        });
     }
 
     std::string ReadItemPath(uintptr_t entityAddr) const {
         if (!m_abi || !m_abi->read_item_path) return {};
-        size_t needed = m_abi->read_item_path(entityAddr, nullptr, 0);
-        if (needed <= 1) return {};
-        std::string s;
-        s.resize(needed - 1);
-        m_abi->read_item_path(entityAddr, s.data(), needed);
-        return s;
+        return detail::ReadHostText<char>([&](char* buf, size_t size) {
+            return m_abi->read_item_path(entityAddr, buf, size);
+        });
     }
 
     ItemMods ReadItemMods(uintptr_t entityAddr) const {
@@ -2518,35 +2468,27 @@ public:
         return im;
     }
 
-    // In-game-style text for a stat key + value(s) via the host .csd formatter
-    // (the same formatting the Debug panel uses), in English. Empty if unavailable.
+    // In-game-style English text for a stat key + value(s) (the host's .csd stat descriptions). Empty
+    // when there is none, also while the host is still loading them.
     std::string FormatStat(const std::string& statKey, float v0, float v1 = 0.0f) const {
         if (!m_host || !m_host->format_stat_description) return {};
-        char buf[256];
+        char buf[2048];   // as FormatStatLocalized: the host cuts a longer text
         int32_t n = m_host->format_stat_description(statKey.c_str(), v0, v1, buf,
                                                     static_cast<int32_t>(sizeof(buf)));
         return (n > 0) ? std::string(buf, static_cast<size_t>(n)) : std::string();
     }
 
-    // FormatStat in a named GAME language, as UTF-8: the words the game client
-    // shows in that language (the host's stat_descriptions.csd `lang` blocks).
-    // `language`: "English", "French", "German", "Portuguese", "Russian", "Thai",
-    // "Traditional Chinese", "Simplified Chinese", "Spanish", "Korean", "Japanese"
-    // (any case) or a short code ("ko", "ru", "zh-CN", "zh-TW", "pt-BR", ...);
-    // nullptr / "" / "English" give FormatStat's text. Empty with *pending = true
-    // while the host is still loading the text (its .csd set, or that language,
-    // parsed in the background on first use): ask again on a later frame and do
-    // not cache that result. Empty with *pending = false: no text - an unknown
-    // language or stat, a host whose .csd set failed to load, a non-English
-    // language on a host older than desktop 347, or (older host, English) the
-    // .csd set still loading there. A stat without a translation keeps its
-    // English text; a host that cannot build the language's table at all answers
-    // every stat in English.
+    // FormatStat in a named GAME language, UTF-8: the words the game client shows in that language.
+    // `language`: "English", "French", "German", "Portuguese", "Russian", "Thai", "Traditional Chinese",
+    // "Simplified Chinese", "Spanish", "Korean", "Japanese" (any case) or a short code ("ko", "ru",
+    // "zh-CN", "zh-TW", "pt-BR", ...); nullptr / "" is English. Empty with *pending = true while the host
+    // is still loading the text (parsed in the background on first use): ask again on a later frame and
+    // do not cache that result. Empty with *pending = false: no text (an unknown language or stat, a
+    // failed .csd load, a host older than desktop 347 for anything but English). A stat without a
+    // translation keeps its English text.
     std::string FormatStatLocalized(const std::string& statKey, float v0, float v1,
                                     const char* language, bool* pending = nullptr) const {
         if (pending) *pending = false;
-        // Tail function: read the pointer only when the host's HostAbi covers it.
-        // Routed through m_host (HostAbi tail), not m_abi (InventoryServiceAbi).
         if (!m_host || m_host->size_bytes < offsetof(HostAbi, format_stat_description_lang) +
                 sizeof(m_host->format_stat_description_lang) ||
                 !m_host->format_stat_description_lang) {
@@ -2573,7 +2515,6 @@ public:
         return (n > 0) ? std::string(buf, static_cast<size_t>(n)) : std::string();
     }
 
-    // Base defensive values for an item (base, not the computed tooltip total).
     ItemBaseStats ReadItemBaseStats(uintptr_t entityAddr) const {
         ItemBaseStats r;
         if (!m_host || !m_host->read_item_base_stats) return r;
@@ -2585,25 +2526,27 @@ public:
         return r;
     }
 
-    // Aggregated stats (StatsFromMods) as {statId, value} pairs (waystone
-    // Item Rarity/Pack Size/etc. + every aggregated stat).
+    // Aggregated stats (StatsFromMods) as {statId, value} pairs: a waystone's item rarity, pack size, etc.
     std::vector<std::pair<int, int>> ReadItemAggregatedStats(uintptr_t entityAddr) const {
         std::vector<std::pair<int, int>> out;
         if (!m_host || !m_host->read_item_aggregated_stats) return out;
-        int32_t buf[128];
-        int32_t count = m_host->read_item_aggregated_stats(entityAddr, buf, 64);
-        int32_t n = (count < 64) ? count : 64;
-        for (int32_t i = 0; i < n; ++i)
-            out.emplace_back(buf[2 * i], buf[2 * i + 1]);
+        // Room for far more than an item holds (some dozens), so one call reads any item whole. The
+        // answer is the list's own count: a larger one is no item's list but what an older host makes
+        // of an address that is no item any more (up to millions of pairs). Never follow it.
+        constexpr int32_t kMaxPairs = 1024;
+        int32_t pairs[2 * kMaxPairs];   // not zeroed: only what the host wrote is read
+        const int32_t count = m_host->read_item_aggregated_stats(entityAddr, pairs, kMaxPairs);
+        if (count <= 0 || count > kMaxPairs) return out;
+        out.reserve(static_cast<size_t>(count));
+        for (int32_t i = 0; i < count; ++i)
+            out.emplace_back(pairs[2 * i], pairs[2 * i + 1]);
         return out;
     }
 
-    // ---- Optional tail (desktop 395+): an item's shop listing and the skills it grants.
-    // Routed through m_host (HostAbi tail), never m_abi (InventoryServiceAbi is frozen), and each
-    // pointer is read only when the host's HostAbi covers it; Has*() say so up front. `item` is an
-    // item's Address from a scan of the last second: the game replaces a listed item's entity
-    // whenever its listing changes, so key a listing by inventory id + SlotX/SlotY + Path, never
-    // by Address, and never keep an Address. Each call reads the game anew (nothing is cached).
+    // Desktop 395+: an item's shop listing and the skills it grants, read from the game on each call.
+    // `item` is an item's Address from a scan of the last second: the game replaces a listed item's
+    // entity whenever its listing changes, so never keep an Address and key a listing by inventory id +
+    // SlotX/SlotY + Path.
 
     bool HasItemListing() const {
         return m_host && m_host->size_bytes >= offsetof(HostAbi, read_item_listing) + sizeof(m_host->read_item_listing) &&
@@ -2682,12 +2625,10 @@ public:
         return result;
     }
 
-    // ---- Optional tail (desktop 396+): the offers of the Well of Souls window. Routed through
-    // m_host like the tail above, the pointer read only when the host's HostAbi covers it;
-    // HasUnveilOptions() says so up front. The offers are there only while the window shows them
-    // (after Reveal; during the reveal animation they appear one by one): poll a few times a
-    // second at most while the window is open. Each call reads the game anew (nothing is cached).
-    // The slot item: any offer's ItemEntity, or the inventory named "Unveiling1".
+    // Desktop 396+: the offers of the Well of Souls window, read from the game on each call. They are
+    // there only while the window shows them (after Reveal; during the reveal animation they appear one
+    // by one): poll a few times a second at most while the window is open. The slot item: any offer's
+    // ItemEntity, or the inventory named "Unveiling1".
 
     bool HasUnveilOptions() const {
         return m_host &&
@@ -2771,22 +2712,12 @@ public:
 
     std::string GetStringId(uintptr_t addr) const {
         if (!m_abi || !m_abi->get_string_id) return {};
-        size_t needed = m_abi->get_string_id(addr, nullptr, 0);
-        if (needed <= 1) return {};
-        std::string s;
-        s.resize(needed - 1);
-        m_abi->get_string_id(addr, s.data(), needed);
-        return s;
+        return detail::ReadHostText<char>([&](char* buf, size_t size) { return m_abi->get_string_id(addr, buf, size); });
     }
 
     std::string GetText(uintptr_t addr) const {
         if (!m_abi || !m_abi->get_text) return {};
-        size_t needed = m_abi->get_text(addr, nullptr, 0);
-        if (needed <= 1) return {};
-        std::string s;
-        s.resize(needed - 1);
-        m_abi->get_text(addr, s.data(), needed);
-        return s;
+        return detail::ReadHostText<char>([&](char* buf, size_t size) { return m_abi->get_text(addr, buf, size); });
     }
 
     bool ComputeScreenRect(uintptr_t addr, float& x, float& y, float& w, float& h) const {
@@ -2796,12 +2727,9 @@ public:
 
     struct ScreenRect { float x = 0, y = 0, w = 0, h = 0; bool ok = false; };
 
-    // Batch variant of ComputeScreenRect. Returns one ScreenRect per input addr
-    // (same order). Empty / all-not-ok if the host is too old to provide it.
+    // ComputeScreenRect for many elements in one call: one ScreenRect per address, in the same order.
     std::vector<ScreenRect> ComputeScreenRects(const std::vector<uintptr_t>& addrs) const {
         std::vector<ScreenRect> out(addrs.size());
-        // compute_screen_rects lives on the HostAbi tail (see PluginAbi.h), so it
-        // is reached through m_host, not m_abi. Old hosts leave it null -> all not-ok.
         if (!m_host || !m_host->compute_screen_rects || addrs.empty()) return out;
         std::vector<PsdkScreenRectAbi> tmp(addrs.size());
         m_host->compute_screen_rects(addrs.data(), static_cast<int32_t>(addrs.size()), tmp.data());
@@ -2825,10 +2753,7 @@ public:
             ? m_abi->find_panel_by_string_id(parent, stringId) : 0;
     }
 
-    // ---- Optional tail (desktop 365+): control names and UI search. Both live on
-    // the HostAbi tail, so they are reached through m_host (never m_abi:
-    // UiServiceAbi is frozen), and each pointer is read only when the host's
-    // HostAbi covers it (size_bytes); HasControlNames / HasFindElements say so.
+    // Desktop 365+: control names and UI search.
     using MatchKind = UiMatchKind;
 
     bool HasControlNames() const {
@@ -2842,13 +2767,11 @@ public:
     // GetText return the LOCALIZED display text instead.
     std::string GetControlName(uintptr_t addr) const {
         if (!HasControlNames() || addr == 0) return {};
-        char stackBuf[128];
-        const size_t n = m_host->ui_get_control_name(addr, stackBuf, sizeof(stackBuf));
-        if (n == 0) return {};
-        if (n < sizeof(stackBuf)) return std::string(stackBuf, n);
-        std::vector<char> big(n + 1, '\0');
-        if (m_host->ui_get_control_name(addr, big.data(), big.size()) == 0) return {};
-        return std::string(big.data());   // a name that changed between the calls stays cut
+        // This getter answers the length without the NUL (0 = none).
+        return detail::ReadHostText<char>([&](char* buf, size_t size) {
+            const size_t length = m_host->ui_get_control_name(addr, buf, size);
+            return length == 0 ? size_t(0) : length + 1;
+        });
     }
 
     bool HasFindElements() const {
@@ -2881,11 +2804,9 @@ public:
 // Reached as ctx()->Render.
 class RenderService {
     const RenderServiceAbi* m_abi = nullptr;
-    const HostAbi*       m_host = nullptr;
 public:
-    void Init(const RenderServiceAbi* abi, const HostAbi* host) {
+    void Init(const RenderServiceAbi* abi, const HostAbi*) {
         m_abi = abi;
-        m_host = host;
     }
 
     bool WorldToScreen(float wx, float wy, float wz, float& sx, float& sy) const {
@@ -2986,7 +2907,7 @@ public:
     size_t SizeBytes() const { return ElementCount() * sizeof(float); }
 };
 
-// Walkability, terrain height, and loaded tile locations. Reached as ctx()->Terrain.
+// Walkability, terrain height, tile locations and rooms. Reached as ctx()->Terrain.
 class TerrainService {
     const TerrainServiceAbi* m_abi = nullptr;
     const HostAbi*        m_host = nullptr;
@@ -3007,9 +2928,8 @@ public:
         return HeightGridHandle{ raw };
     }
 
-    // One grid cell of the walkable grid. Hosts older than GetAreaRooms
-    // (AreaRooms::Supported == false) read the wrong byte here; on those,
-    // decode GetWalkableGrid() instead.
+    // One cell of the walkable grid. Hosts without GetAreaRooms (AreaRooms::Supported == false) read
+    // the wrong byte here: decode GetWalkableGrid() on those.
     bool IsWalkable(int gridX, int gridY) const {
         return m_abi && m_abi->is_walkable && m_abi->is_walkable(gridX, gridY) != 0;
     }
@@ -3037,16 +2957,11 @@ public:
             &c);
     }
 
-    // The current area's generated rooms (see AreaRoom), copied from one host
-    // publication. Ready == false while not in game, loading, or while the host
-    // is still reading the area's rooms: the area's rooms are not known yet, so
-    // do not keep using an older list; ask again later. Supported == false on a
-    // host older than this call. To copy only when the list changes, keep the
-    // last result and refresh it when GetAreaRoomsRevision() != its Revision.
-    // Routed through m_host (HostAbi tail), not m_abi (TerrainServiceAbi).
+    // The current area's generated rooms (see AreaRoom). Ready == false means they are not known yet: do
+    // not keep using an older list, ask again later. To copy only when the list changes, keep the last
+    // result and refresh it when GetAreaRoomsRevision() != its Revision.
     AreaRooms GetAreaRooms() const {
         AreaRooms result;
-        // Tail function: read the pointer only when the host's HostAbi covers it.
         if (!m_host || m_host->size_bytes < offsetof(HostAbi, enumerate_area_rooms) +
                 sizeof(m_host->enumerate_area_rooms) || !m_host->enumerate_area_rooms)
             return result;
@@ -3065,9 +2980,8 @@ public:
         return result;
     }
 
-    // Revision of the host's room list without copying it (no allocation):
-    // GetAreaRooms().Revision, i.e. 0 while the list is not ready and on a host
-    // older than GetAreaRooms. `ready` (optional) receives GetAreaRooms().Ready.
+    // GetAreaRooms().Revision without copying the rooms (no allocation), 0 while the list is not ready.
+    // `ready` (optional) receives GetAreaRooms().Ready.
     uint64_t GetAreaRoomsRevision(bool* ready = nullptr) const {
         if (ready) *ready = false;
         if (!m_host || m_host->size_bytes < offsetof(HostAbi, enumerate_area_rooms) +
@@ -3100,17 +3014,16 @@ public:
 
     std::wstring ReadStdWString(uintptr_t containerAddr) const {
         if (!m_abi || !m_abi->read_std_wstring) return {};
-        size_t needed = m_abi->read_std_wstring(containerAddr, nullptr, 0);
-        if (needed <= 1) return {};
-        std::wstring s;
-        s.resize(needed - 1);
-        m_abi->read_std_wstring(containerAddr, s.data(), needed);
-        return s;
+        return detail::ReadHostText<wchar_t>([&](wchar_t* buf, size_t size) {
+            return m_abi->read_std_wstring(containerAddr, buf, size);
+        });
     }
 
+    // The elements of a std::vector as raw bytes, at most maxElements: a result of exactly maxElements *
+    // elementSize bytes may be cut, so ask again with a larger maxElements.
     std::vector<uint8_t> ReadStdVector(uintptr_t containerAddr, int elementSize,
                                        int maxElements = 1024) const {
-        if (!m_abi || !m_abi->read_std_vector || elementSize <= 0) return {};
+        if (!m_abi || !m_abi->read_std_vector || elementSize <= 0 || maxElements <= 0) return {};
         std::vector<uint8_t> buf(static_cast<size_t>(maxElements) * elementSize);
         int32_t count = maxElements;
         if (!m_abi->read_std_vector(containerAddr, elementSize, buf.data(), &count))
@@ -3132,14 +3045,12 @@ public:
     }
 };
 
-// Write to the host log (Info / Warn / Error). Reached as ctx()->Log.
+// Write to the host log. Reached as ctx()->Log.
 class LogService {
     const LogServiceAbi* m_abi = nullptr;
-    const HostAbi*    m_host = nullptr;
 public:
-    void Init(const LogServiceAbi* abi, const HostAbi* host) {
+    void Init(const LogServiceAbi* abi, const HostAbi*) {
         m_abi = abi;
-        m_host = host;
     }
 
     void Log(const char* level, const char* message) const {
@@ -3151,11 +3062,24 @@ public:
     void Error(const char* message) const { Log("Error",   message); }
 };
 
-// Subscribe to host events (area change, frame, attach/detach); the returned
-// Token unsubscribes on destruct. Reached as ctx()->Events.
+// Host events: Frame runs on the render thread, the others on the host's game-reader thread. Keep the
+// Token of a subscription and pass it to Unsubscribe, normally in OnDisable: destroying a Token does
+// nothing. What is left is released only when the plugin is unloaded, and hosts up to desktop 425 call
+// it also while the plugin is off. Reached as ctx()->Events.
 class EventsService {
     const EventsServiceAbi* m_abi = nullptr;
-    std::map<uint64_t, std::function<void()>*> m_holders;
+
+    // One subscription's callback; the host keeps the raw pointer as its userdata. A call takes a
+    // reference of its own first, so the callback may unsubscribe itself (or be unsubscribed while
+    // it still runs on another thread) and lives until it returns.
+    struct Holder : std::enable_shared_from_this<Holder> {
+        explicit Holder(std::function<void()> cb) : callback(std::move(cb)) {}
+        std::function<void()> callback;
+    };
+    // Worker-thread callbacks may subscribe or unsubscribe too. Never held across a host call:
+    // unsubscribe waits for running callbacks, which may want it.
+    std::mutex m_mutex;
+    std::map<uint64_t, std::shared_ptr<Holder>> m_holders;
 public:
     struct Token {
         uint64_t Value = 0;
@@ -3173,33 +3097,28 @@ public:
     EventsService& operator=(EventsService&&) = delete;
 
     ~EventsService() {
-        if (m_abi && m_abi->unsubscribe) {
-            for (auto& kv : m_holders) {
-                m_abi->unsubscribe(kv.first);
-                delete kv.second;
-            }
-        } else {
-            for (auto& kv : m_holders) {
-                delete kv.second;
-            }
+        std::map<uint64_t, std::shared_ptr<Holder>> holders;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            holders.swap(m_holders);
         }
-        m_holders.clear();
+        if (m_abi && m_abi->unsubscribe)
+            for (const auto& kv : holders) m_abi->unsubscribe(kv.first);
     }
 
     Token Subscribe(EventKind kind, std::function<void()> cb) {
         if (!m_abi || !m_abi->subscribe) return {};
-        auto* holder = new std::function<void()>(std::move(cb));
-        uint64_t tok = m_abi->subscribe(
+        auto holder = std::make_shared<Holder>(std::move(cb));
+        const uint64_t tok = m_abi->subscribe(
             static_cast<PsdkEventKind>(kind),
             [](void* ud) {
-                (*static_cast<std::function<void()>*>(ud))();
+                const std::shared_ptr<Holder> running = static_cast<Holder*>(ud)->shared_from_this();
+                running->callback();
             },
-            holder);
-        if (!tok) {
-            delete holder;
-            return {};
-        }
-        m_holders[tok] = holder;
+            holder.get());
+        if (!tok) return {};
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_holders.emplace(tok, std::move(holder));
         return Token{ tok };
     }
 
@@ -3208,18 +3127,23 @@ public:
     Token OnGameAttached(std::function<void()> cb) { return Subscribe(EventKind::GameAttached, std::move(cb)); }
     Token OnGameDetached(std::function<void()> cb) { return Subscribe(EventKind::GameDetached, std::move(cb)); }
 
+    // Any thread, also from inside the callback itself.
     void Unsubscribe(Token tok) {
         if (!tok.Valid() || !m_abi || !m_abi->unsubscribe) return;
-        auto it = m_holders.find(tok.Value);
-        if (it == m_holders.end()) return;
+        std::shared_ptr<Holder> holder;   // released only after the host dropped the subscription
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            const auto it = m_holders.find(tok.Value);
+            if (it == m_holders.end()) return;
+            holder = std::move(it->second);
+            m_holders.erase(it);
+        }
         m_abi->unsubscribe(tok.Value);
-        delete it->second;
-        m_holders.erase(it);
     }
 };
 
-// Per-plugin overlay requests (receive sleeping entities, capture overlay
-// input). Auto-cleared on unload. Reached as ctx()->Overlay.
+// Per-plugin overlay requests, dropped when the plugin is disabled or unloaded. Reached as
+// ctx()->Overlay.
 class OverlayService {
     const OverlayServiceAbi* m_abi = nullptr;
     const HostAbi*           m_host = nullptr;
@@ -3231,6 +3155,8 @@ public:
         m_plugin_token = token;
     }
 
+    // Also list the entities in the Useless state (an opened chest). The game's sleeping-entity map is
+    // SetEntityScanFlags.
     void SetIncludeSleepingEntities(bool enable) const {
         if (m_abi && m_abi->set_include_sleeping_entities) {
             m_abi->set_include_sleeping_entities(m_plugin_token, enable ? 1 : 0);
@@ -3243,29 +3169,22 @@ public:
         }
     }
 
-    // Optional tail (desktop 365+): reached through m_host (OverlayServiceAbi is
-    // frozen), the pointer read only when the host's HostAbi covers it.
     bool HasEntityScanFlags() const {
         return m_host && m_host->size_bytes >= offsetof(HostAbi, set_entity_scan_flags) +
                    sizeof(m_host->set_entity_scan_flags) && m_host->set_entity_scan_flags;
     }
 
-    // This plugin's wider entity scan (EntityScan::* bits; 0 drops it). Auto-
-    // cleared on disable / unload; clear it yourself when you no longer need it,
-    // the sleeping scan costs the host a fuller entity walk.
-    //   IncludeSleeping: the entity list also carries the sleeping map
-    //     (Entity::IsSleeping) and decoration ids; Useless entities still need
-    //     SetIncludeSleepingEntities.
-    //   StashObjects: GameService::EnumerateStashObjects answers (implies
-    //     IncludeSleeping).
-    // No-op on a host older than this call.
+    // Desktop 365+, no-op on an older host. This plugin's wider entity scan (EntityScan::* bits; 0 drops
+    // it). Clear it when you no longer need it: the sleeping scan costs the host a fuller entity walk.
+    //   IncludeSleeping: the entity list also carries the sleeping map (Entity::IsSleeping) and
+    //     decoration ids; Useless entities still need SetIncludeSleepingEntities.
+    //   StashObjects: GameService::EnumerateStashObjects answers (implies IncludeSleeping).
     void SetEntityScanFlags(uint32_t flags) const {
         if (HasEntityScanFlags()) m_host->set_entity_scan_flags(m_plugin_token, flags);
     }
 
-    // Optional tail (desktop 366+): informational windows with the host's gear menu
-    // (HostAbi::info_window_begin). Use PluginSDK::InfoWindow (PluginInfoWindow.h),
-    // which falls back to a plain ImGui window on an older host.
+    // Desktop 366+: informational windows with the host's gear menu. Use PluginSDK::InfoWindow
+    // (PluginInfoWindow.h), which falls back to a plain ImGui window on an older host.
     bool HasInfoWindows() const {
         return m_host && m_host->size_bytes >= offsetof(HostAbi, info_window_end) +
                    sizeof(m_host->info_window_end) && m_host->info_window_begin && m_host->info_window_end;
@@ -3392,7 +3311,7 @@ public:
 struct GameLanguageInfo {
     std::string gameCode = "en";       // Languages.dat code: "en", "fr", "de", "pt-BR", "ru", "th",
                                        // "zh-TW", "zh-CN", "es", "ko-KR", "ja-JP"
-    std::string csdName  = "English";  // .csd block name: the language of FormatStatDescriptionLang
+    std::string csdName  = "English";  // .csd block name: the `language` of Inventory.FormatStatLocalized
     uint64_t    revision = 0;          // moves only when the game language changes
     bool        known    = false;      // false on an older host (English assumed)
 };
@@ -3571,6 +3490,16 @@ struct PriceStatus { bool loaded=false; int totalItems=0;
 class PricesService {
     const PricesServiceAbi* m_abi = nullptr;
     const HostAbi*          m_host = nullptr;
+
+    // The host's cached icon file of a priced name, an absolute UTF-8 path; "" when it has none. A path
+    // Windows opens (under MAX_PATH UTF-16 units) takes up to three bytes per unit.
+    std::string IconPath(const char* name) const {
+        if (!m_host || !m_host->lookup_price_icon) return {};
+        char path[MAX_PATH * 3 + 1];
+        path[0] = '\0';
+        return m_host->lookup_price_icon(name, path, static_cast<int32_t>(sizeof(path))) ? std::string(path) : std::string();
+    }
+
 public:
     void Init(const PricesServiceAbi* abi, const HostAbi* host) { m_abi = abi; m_host = host; }
 
@@ -3581,11 +3510,7 @@ public:
         if (m_abi->lookup_price(name.c_str(), &a)) {
             r.found = a.found != 0; r.chaos = a.chaos; r.divine = a.divine; r.exalt = a.exalt;
             r.category = a.category;
-            if (m_host && m_host->lookup_price_icon) {
-                char ip[260] = {};
-                if (m_host->lookup_price_icon(name.c_str(), ip, (int32_t)sizeof(ip)))
-                    r.iconPath = ip;
-            }
+            r.iconPath = IconPath(name.c_str());
         }
         return r;
     }
@@ -3620,18 +3545,12 @@ public:
             a.category[sizeof(a.category) - 1] = '\0';
             r.found = true; r.chaos = a.chaos; r.divine = a.divine; r.exalt = a.exalt;
             r.category = a.category;
-            if (name[0] && m_host->lookup_price_icon) {
-                char ip[260] = {};
-                if (m_host->lookup_price_icon(name, ip, static_cast<int32_t>(sizeof(ip))))
-                    r.iconPath = ip;
-            }
+            if (name[0]) r.iconPath = IconPath(name);
         }
         return r;
     }
 
     uint64_t GetRevision() const {
-        // This optional callback extends the previously required host prefix.
-        // Check the complete pointer's extent before accessing an older table.
         if (!m_host || m_host->size_bytes < offsetof(HostAbi, get_prices_revision) + sizeof(m_host->get_prices_revision))
             return 0;
         return m_host->get_prices_revision ? m_host->get_prices_revision() : 0;
@@ -3658,19 +3577,18 @@ struct Runeshape {
     std::string anchorName;
     int         rewardCount = 0;
     int         bestIndex   = -1;
-    std::vector<int> propagatingSlots;  // slot(s) whose rune propagates (0.5.4)
-    // Best recipe-combination weight at this station (user per-rune weights,
-    // Radar -> RuneShape tab; 0 when the user has no weights configured).
+    std::vector<int> propagatingSlots;  // slot(s) whose rune propagates
+    // Best recipe-combination weight at this station (the user's per-rune weights, Radar -> RuneShape
+    // tab; 0 when none are configured).
     int         comboWeight = 0;
-    // Anchor rune identity: Expedition2Runes row index (-1 = anchor-less
-    // unique station) and the anchor's slot position (0-based).
+    // Expedition2Runes row index of the anchor rune (-1 = anchor-less unique station) and its slot
+    // (0-based).
     int         anchorRuneIdx = -1;
     int         anchorPos     = 0;
-    // Collected or broken/unavailable — the host hides it on the radar;
-    // overlays should gray it out.
+    // Collected or broken/unavailable: the host hides it on the radar, overlays should gray it out.
     bool        completed     = false;
-    // Per-slot rune indices of the best-priced recipe (empty = unknown; show
-    // just the anchor rune in its slot). -1 entries = empty slots.
+    // Per-slot rune indices of the best-priced recipe (of the best weight when none has a price); -1 =
+    // empty slot. Empty vector = unknown: show just the anchor rune in its slot.
     std::vector<int> bestRunes;
 };
 
@@ -3681,29 +3599,21 @@ struct RuneshapeReward {
     float       unitChaos  = 0.f;
     float       totalChaos = 0.f;
     bool        priced     = false;
-    // Rune propagation (0.5.4): rune(s) at this recipe's propagating slot(s).
-    std::string propagatingRunes;            // e.g. "Power" / "Cold, Time"; "" if none
+    std::string propagatingRunes;            // rune(s) at the propagating slot(s): "Power" / "Cold, Time"; "" if none
     int         propagatingCount   = 0;
     bool        propagatingHasRare = false;  // any propagating rune is rare ("purple")
-    // Combination weight of THIS recipe: sum of the user's per-rune weights
-    // over its slots (Radar -> RuneShape tab).
-    int         comboWeight        = 0;
-    // Number of rune slots in this recipe (recipe size).
-    int         recipeSize         = 0;
+    int         comboWeight        = 0;      // sum of the user's per-rune weights over this recipe's slots
+    int         recipeSize         = 0;      // rune slots in this recipe
 };
 
-// Runeshape devices and their per-entity reward lists.
-// Reached as ctx()->Runeshape.
+// Runeshape devices and their rewards. Reached as ctx()->Runeshape.
 class RuneshapeService {
     const RuneshapeServiceAbi* m_abi  = nullptr;
-    const HostAbi*             m_host = nullptr;
 public:
-    void Init(const RuneshapeServiceAbi* abi, const HostAbi* host) {
-        m_abi  = abi;
-        m_host = host;
+    void Init(const RuneshapeServiceAbi* abi, const HostAbi*) {
+        m_abi = abi;
     }
 
-    // Collect all resolved Runeshape devices.
     std::vector<Runeshape> Runeshapes() const {
         std::vector<Runeshape> out;
         if (!m_abi || !m_abi->enumerate_runeshapes) return out;
@@ -3735,7 +3645,6 @@ public:
         return out;
     }
 
-    // Collect rewards for a specific Runeshape entity.
     std::vector<RuneshapeReward> Rewards(uint64_t entityId) const {
         std::vector<RuneshapeReward> out;
         if (!m_abi || !m_abi->enumerate_rewards) return out;
@@ -3763,45 +3672,40 @@ public:
     }
 };
 
-// ---------------------------------------------------------------------------
-// Atlas service — live endgame-atlas panel data (nodes / per-anchor adjacency
-// / selection vectors / Rite line seed / eligibility weights), read host-side
-// through the GameLibrary atlas offsets. See PsdkAtlasNodeDetail for the
-// per-node cost model: request only the detail bits a hot path needs.
-// ---------------------------------------------------------------------------
+// Live endgame-atlas panel data. PsdkAtlasNodeDetail says what each detail bit costs per node: ask only
+// for the bits a hot path needs.
 
-// One atlas node (owned view of AtlasNodeAbi). Grid coords are stable per map;
-// the node ADDRESSES churn every frame as the atlas UI rebuilds.
+// One atlas node (owned view of AtlasNodeAbi). Grid coords are stable per map; the node ADDRESSES change
+// every frame.
 struct AtlasNode {
     int         gridX = 0;
     int         gridY = 0;
     uintptr_t   uiAddress    = 0;   // node UI widget (Ui.ComputeScreenRect target)
     uintptr_t   extraAddress = 0;   // per-node data record
-    uint32_t    marker   = 0;       // Record detail: Rite line-map type (0x47B = non-reward)
-    uint32_t    flags    = 0;       // Record detail: bit0 AccessibleNow, bit1 Completed
+    uint32_t    marker   = 0;       // Record detail: Rite line-map type up to PoE2 0.5; 0 on every node since 1.0
+    uint32_t    flags    = 0;       // Record detail: raw type / icon byte, no progress flags (use mapState)
     int         biome    = 0;       // UiState detail: EndGameMapBiomes _rid
-    int         mapState = 0;       // UiState detail: low 2 bits; bit1 = completed
+    int         mapState = 0;       // UiState detail: & 3 = 0 unavailable, 1 available, 2 / 3 completed (2 available)
     std::string name;               // Name detail: display name ("" unresolved)
 };
 
-// One per-anchor adjacency entry (the Rite "conn table"). Neighbour slot
-// order is preserved — the reward fn's neighbour rank derives from it.
+// One per-anchor adjacency entry (the Rite "conn table"). Slot order is preserved: the reward function's
+// neighbour rank derives from it.
 struct AtlasConnection {
     int x = 0, y = 0;                             // anchor map grid
     std::vector<std::pair<int, int>> neighbors;   // linked grids (up to 5)
 };
 
 struct AtlasGridPoint { int x = 0, y = 0; };
-// One RAW weight row; keys repeat across rows — dedup-sum client-side.
+// One RAW weight row; keys repeat across rows: sum them.
 struct AtlasWeight    { int key = 0; int value = 0; };
 
+// Reached as ctx()->Atlas.
 class AtlasService {
     const AtlasServiceAbi* m_abi  = nullptr;
-    const HostAbi*         m_host = nullptr;
 public:
-    void Init(const AtlasServiceAbi* abi, const HostAbi* host) {
-        m_abi  = abi;
-        m_host = host;
+    void Init(const AtlasServiceAbi* abi, const HostAbi*) {
+        m_abi = abi;
     }
 
     // Atlas panel address; 0 = panel absent (not in game / UI not built).
@@ -3809,8 +3713,8 @@ public:
         return (m_abi && m_abi->get_panel) ? m_abi->get_panel() : 0;
     }
 
-    // All atlas nodes. detail = PSDK_ATLAS_NODE_* bits; the default skips the
-    // expensive names — resolve those lazily via GetNodeName().
+    // All atlas nodes. detail = PSDK_ATLAS_NODE_* bits; the default skips the expensive names: resolve
+    // those lazily with GetNodeName().
     std::vector<AtlasNode> Nodes(
             int detail = PSDK_ATLAS_NODE_RECORD | PSDK_ATLAS_NODE_UISTATE) const {
         std::vector<AtlasNode> out;
@@ -3837,8 +3741,7 @@ public:
         return out;
     }
 
-    // The per-anchor adjacency table (viewport-dependent: grows/shrinks with
-    // the loaded atlas region).
+    // The per-anchor adjacency table of the loaded atlas region (it grows and shrinks with the view).
     std::vector<AtlasConnection> Connections() const {
         std::vector<AtlasConnection> out;
         if (!m_abi || !m_abi->enumerate_connections) return out;
@@ -3862,8 +3765,9 @@ public:
         return out;
     }
 
-    // which = 0 -> selection A (revealed Rite-line "purple" maps),
-    // which = 1 -> selection B (picked anchors, in pick order).
+    // which = 1 -> B: the picked anchors, in pick order. which = 0 -> A: with a Rite line active
+    // (GetLineSeed() != 0) the line's maps the game offers, else the valid targets of an item's
+    // "Select N maps" view.
     std::vector<AtlasGridPoint> Selection(int which) const {
         std::vector<AtlasGridPoint> out;
         if (!m_abi || !m_abi->get_selection) return out;
@@ -3885,7 +3789,7 @@ public:
         return seed;
     }
 
-    // Raw eligibility-weight rows; stat keys depend on the game build.
+    // Raw eligibility-weight rows; the keys are runtime stat keys and move with the game build.
     std::vector<AtlasWeight> Weights() const {
         std::vector<AtlasWeight> out;
         if (!m_abi || !m_abi->enumerate_weights) return out;
@@ -3910,24 +3814,17 @@ public:
     }
 };
 
-// ---------------------------------------------------------------------------
-// Sekhema service — Trial of the Sekhemas floor-map data (room graph /
-// choices / content FK rows) plus the StateMachine flag reads trial objects
-// need, read host-side through the GameLibrary SekhemaTrial offsets. The
-// graph calls take the trial panel UI address explicitly: keep your own panel
-// discovery (ProbeFloor is the cheap per-node BFS pre-filter) or start from
-// GetPanel(), the host's direct child-index resolution.
-// ---------------------------------------------------------------------------
+// The Trial of the Sekhemas floor map plus the StateMachine flags trial objects need. The graph calls
+// take the trial panel's UI address: GetPanel() answers the host's, or find it yourself with ProbeFloor.
 
-// Floor header: per-run dynamic state (choices/counter) + per-layer room
-// counts of the static graph. (counter & 7) = choices made.
+// Floor header: the per-run state plus the per-layer room counts of the static graph.
 struct SekhemaFloor {
     bool      valid = false;
     uintptr_t floorData  = 0;        // resolved FloorData base (change signal)
     int       layerCount = 0;
     std::vector<int>     roomCounts; // rooms per layer
     std::vector<uint8_t> choices;    // per-layer chosen room index; 0xFF = none
-    uint8_t   counter = 0;
+    uint8_t   counter = 0;           // (counter & 7) = choices made
 };
 
 // One room of the static floor graph (immutable for a whole floor).
@@ -3937,9 +3834,8 @@ struct SekhemaRoom {
     std::vector<int> connections;    // room indices in the NEXT layer
 };
 
-// One resolved content FK pair. Dispatch on tablePath and read only the field
-// meaningful for that table (SanctumRooms -> rowId, SanctumPersistentEffects
-// -> rowName) — the other may hold noise where the row layout differs.
+// One resolved content FK pair. Dispatch on tablePath and use only the string that table has
+// (SanctumRooms -> rowId, SanctumPersistentEffects -> rowName): the other may hold noise.
 struct SekhemaContentFk {
     uintptr_t   rowAddress   = 0;    // DAT row object (identity/change signal)
     uintptr_t   tableAddress = 0;    // DAT table object
@@ -3948,33 +3844,29 @@ struct SekhemaContentFk {
     std::string rowName;             // localized display name
 };
 
-// One content entry: which (layer, room) it decorates + its FK pairs. The
-// target indices are delivered as read — bounds-check against the graph
-// before joining.
+// One content entry: which (layer, room) it decorates + its FK pairs. The target is delivered as read:
+// check it against the graph before joining.
 struct SekhemaContentEntry {
     int layer = 0;
     int roomIndex = 0;
     std::vector<SekhemaContentFk> fks;   // up to 3
 };
 
+// Reached as ctx()->Sekhema.
 class SekhemaService {
     const SekhemaServiceAbi* m_abi  = nullptr;
-    const HostAbi*           m_host = nullptr;
 public:
-    void Init(const SekhemaServiceAbi* abi, const HostAbi* host) {
-        m_abi  = abi;
-        m_host = host;
+    void Init(const SekhemaServiceAbi* abi, const HostAbi*) {
+        m_abi = abi;
     }
 
-    // Host-resolved trial panel (the trial panel under GameUI, floor-object gated);
-    // 0 = absent / controller mode / not in game.
+    // The trial panel the host finds while a floor is loaded; 0 = none / controller UI / not in game.
     uintptr_t GetPanel() const {
         return (m_abi && m_abi->get_panel) ? m_abi->get_panel() : 0;
     }
 
-    // Cheap probe: the layer count of the FloorData resolving from uiAddress,
-    // 0 = not a trial floor. Use as the per-node pre-filter when BFS-scanning
-    // the UI tree for the panel.
+    // Cheap probe for your own search of the UI tree: the layer count when uiAddress carries a trial
+    // floor, else 0.
     int ProbeFloor(uintptr_t uiAddress) const {
         return (m_abi && m_abi->probe_floor)
             ? static_cast<int>(m_abi->probe_floor(uiAddress)) : 0;
@@ -4066,8 +3958,8 @@ public:
         return used ? 1 : 0;
     }
 
-    // One shared-state VALUE (8 bytes per define_shared_state entry, define
-    // order — door open/activate states). False when out of range/unreadable.
+    // One shared-state VALUE by its place among the define_shared_state entries (door open/activate
+    // states). False when out of range or unreadable.
     bool GetStateMachineValue(uintptr_t stateMachineAddress, int index,
                               uint64_t& outValue) const {
         outValue = 0;
@@ -4077,8 +3969,7 @@ public:
                                               &outValue) != 0;
     }
 
-    // A UI element's StringId StdWString as UTF-8 — the field trial-HUD leaves
-    // render their numbers into (NOT the Ui.GetText field). "" when empty.
+    // The element's localized text, the same field as Ui.GetText but cut at 255 bytes: prefer GetText.
     std::string GetUiStringId(uintptr_t uiAddress) const {
         if (!m_abi || !m_abi->get_ui_string_id) return {};
         char buf[256] = {};
@@ -4114,27 +4005,24 @@ struct Context {
 
 }
 
-// Wires the host ABI into a plugin instance. Auto-emitted in your DLL when
-// PLUGIN_EXPORTS is defined (the inline definition is at the bottom of this
-// file) — you never call this yourself.
+// Wires the host ABI into a plugin instance; emitted in your DLL when PLUGIN_EXPORTS is defined. The
+// host calls it, never you.
 extern "C" PLUGIN_API void PluginSDK_AttachHost(
     PluginSDK::Plugin* p, const HostAbi* abi, const char* directory);
 
-// The host binds your ImGui context before every DrawUI and DrawSettings call
-// (desktop 366+): with Settings -> "Separate menu window" the two run in DIFFERENT
-// ImGui contexts (DrawUI in the in-game overlay's, DrawSettings in the menu window's),
-// one frame each per loop iteration. Emitted by POEFIXER_PLUGIN_INFO (it needs imgui.h):
-// it sets ctx()->ImGuiContext and makes that context current in your own ImGui copy.
-// Never call it yourself; keep binding ctx()->ImGuiContext at your own entry points too.
+// The host binds your ImGui context before every DrawUI and DrawSettings call (desktop 366+): with
+// Settings -> "Separate menu window" the two run in DIFFERENT ImGui contexts, DrawUI in the in-game
+// overlay's, DrawSettings in the menu window's. Emitted by POEFIXER_PLUGIN_INFO (it needs imgui.h): it
+// sets ctx()->ImGuiContext and makes that context current in your own ImGui copy. Never call it
+// yourself; keep binding ctx()->ImGuiContext at your own entry points too.
 extern "C" PLUGIN_API void PluginSDK_BindImGui(PluginSDK::Plugin* p, void* imguiContext);
 // Writes ctx()->ImGuiContext for PluginSDK_BindImGui (the field is private to Plugin).
 inline void PluginSDK_SetImGuiContextField(PluginSDK::Plugin* p, void* imguiContext);
 
 namespace PluginSDK {
 
-// Base class for every plugin. Subclass it, implement GetName(), and override
-// the hooks you need. The host owns the instance (created via your exported
-// CreatePlugin) — never delete it yourself. Reach the host through ctx().
+// Base class for every plugin. The host owns the instance (created by your CreatePlugin): never delete
+// it yourself.
 class Plugin {
 public:
     virtual ~Plugin() = default;
@@ -4155,18 +4043,19 @@ public:
     // ctx()->ImGuiContext first; gate work on ctx()->Game.IsInGame() as needed.
     virtual void DrawUI() {}
 
-    // Persist configuration; the host may call this on shutdown.
+    // Persist configuration. Called about once a minute while the plugin is on, before OnDisable, and at
+    // shutdown.
     virtual void SaveSettings() {}
 
     // Return true if DrawUI renders an in-game overlay (vs. windows only).
     virtual bool WantsOverlay() const { return false; }
 
-    // ABI version this plugin was built against; the host checks it on load.
+    // The SDK version this plugin was compiled against. The host does not call it: it reads
+    // PluginInfoAbi::sdk_version (POEFIXER_PLUGIN_INFO) before CreatePlugin.
     int GetSDKVersion() const { return PLUGIN_SDK_VERSION; }
 
 protected:
 
-    // The host API. Call services as ctx()->Game, ctx()->Entities, etc.
     const Context* ctx() const { return &m_ctx; }
 
     // This plugin's folder as UTF-8. Prefer DirectoryPath() for a Unicode-safe
@@ -4187,7 +4076,7 @@ protected:
         return std::filesystem::path(wide);
     }
 
-    // False if the host ABI is incompatible (older host) — services are inert.
+    // False when the host is too old for this SDK: every service is inert then.
     bool HostCompatible() const { return m_host_compatible; }
 
 private:
@@ -4210,7 +4099,7 @@ inline void PluginSDK_AttachHost(PluginSDK::Plugin* p,
     p->m_host_compatible =
         (abi != nullptr
          && abi->version == PLUGIN_SDK_VERSION
-         // All earlier services remain required; the price revision tail is optional.
+         // Everything before get_prices_revision is required, the tail from it on is optional.
          && abi->size_bytes >= offsetof(HostAbi, get_prices_revision));
     if (!p->m_host_compatible) return;
 

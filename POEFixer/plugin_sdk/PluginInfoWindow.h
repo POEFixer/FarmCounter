@@ -1,7 +1,7 @@
-// PluginInfoWindow.h — an informational plugin window (a counter, a list, a timer) with the
-// host's gear menu: Lock window, Game overlay mode (off = the window leaves the game and can
-// be placed anywhere on the screens), Reset position, Close. The host remembers its place for
-// each mode, so the plugin keeps no position for it. Header-only.
+// PluginInfoWindow.h: an informational plugin window (a counter, a list, a timer) with the host's gear
+// menu: Lock window, Game overlay mode (off = the window leaves the game and can be placed anywhere on
+// the screens), Reset position, Close. The host remembers its place for each mode, so the plugin keeps
+// no position for it.
 //
 //     void DrawUI() override {
 //         ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
@@ -18,15 +18,14 @@
 //         ImGui::Text("...");
 //     }                                           // the window ends here
 //
-// Rules: DrawUI only. Never SetNextWindowPos / Collapsed for it, and SetNextWindowSize only for
-// an AlwaysAutoResize / NoResize window (the host owns the rest).
-// Push window-level style and call SetNextWindowBgAlpha / SetNextWindowSizeConstraints before
-// it and pop after it ends, never in between (out of game the window is drawn in another ImGui
-// context: the host binds the plugin to it while the window is open). Inside it draw only into
-// the window (no GetForegroundDrawList). Detached() tells whether the window is out of game.
-// After Close the plugin saves its show flag as it saves any setting.
-// On a host older than 366 it is a plain ImGui window at legacyPos / defaultPos (no gear, the
-// place kept for the session only): publish a plugin that uses it with min_host_version 366.
+// Rules: DrawUI only. Never SetNextWindowPos / Collapsed for it, and SetNextWindowSize only for an
+// AlwaysAutoResize / NoResize window (the host owns the rest). Push window-level style and call
+// SetNextWindowBgAlpha / SetNextWindowSizeConstraints before it and pop after it ends, never in between:
+// out of game the window is drawn in another ImGui context, to which the host binds the plugin while the
+// window is open. Inside it draw only into the window (no GetForegroundDrawList). After Close the plugin
+// saves its show flag as it saves any setting.
+// On a host older than 366 it is a plain ImGui window at legacyPos / defaultPos (no gear, the place kept
+// for the session only): publish a plugin that uses it with min_host_version 366.
 #pragma once
 
 #include "PluginSDK.h"
@@ -68,7 +67,7 @@ public:
             desc.legacy_collapsed = o.legacyCollapsed;
             InfoWindowFrameAbi frame{};
             frame.size_bytes = static_cast<uint32_t>(sizeof(frame));
-            m_open8 = (open && !*open) ? 0 : 1;   // closed: the host begins nothing
+            m_open8 = (open && !*open) ? 0 : 1;
             m_hostBegan = overlay.BeginInfoWindow(desc, open ? &m_open8 : nullptr, &frame) != 0;
             if (!m_hostBegan) return;
             m_visible = frame.visible != 0;
@@ -80,9 +79,8 @@ public:
             if (ImGuiContext* g = ImGui::GetCurrentContext()) g->NextWindowData.ClearFlags();
             return;
         }
-        // An older host: a plain window (no gear, no out-of-game mode; ImGui keeps the
-        // place for the session). ImGui window ids are shared by every plugin: the plugin's
-        // own id keeps two plugins' "main" windows apart.
+        // An older host. ImGui window ids are shared by every plugin: the plugin's own id keeps two
+        // plugins' "main" windows apart.
         const PluginInfoAbi* info = PluginSDK_GetInfo();
         const std::string name = std::string(o.title ? o.title : "") + "###" +
                                  ((info && info->id) ? info->id : "plugin") + "." + o.id;

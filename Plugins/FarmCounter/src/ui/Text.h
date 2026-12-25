@@ -1,4 +1,4 @@
-// Text.h — how FarmCounter's texts follow the program language (PluginI18n.h, through PluginSDK.h).
+// How FarmCounter's texts follow the program language (PluginI18n.h, through PluginSDK.h).
 //
 //   * Every text a user reads is a key of lang/en.json (lang/ru.json, ... next to the DLL):
 //     I18n::Tr("key") for a text, I18n::TrF("key", { { "name", value } }) for one with {name}
@@ -39,7 +39,6 @@ inline std::string Num(_In_z_ _Printf_format_string_ const char* format, ...) {
     return buf;
 }
 
-// One line of a text TrF built (TextUnformatted: a translation is no format).
 inline void Show(const std::string& text) { ImGui::TextUnformatted(text.c_str()); }
 
 // The width a combo needs for its widest item text, at least `minimum`.

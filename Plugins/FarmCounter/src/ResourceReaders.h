@@ -1,17 +1,9 @@
 #pragma once
-// ResourceReaders.h — throttled Hiveblood + Atziri-beacon reads with cached values.
+// Hiveblood, gold and the Atziri beacons, read about six times a second on the render thread.
 //
-// Hiveblood comes from the host (ctx()->Game.GetHiveblood — the host maintains the
-// pattern-anchored pointer chain across game patches, so the plugin carries no raw
-// offsets). The Atziri beacon counter ("N / 60" temple-entry resource) is scraped
-// from UI text with the explicit <<incursion_temple_tokens>> marker. A cached
-// element is revalidated every tick and, when stale (area
-// change / game patch moving the panel), re-found with an AMORTIZED bounded BFS
-// over the UI tree instead of a fixed child-index path — fixed paths broke on
-// 0.5.4b and made the counter (and its gain chime) silently die.
-//
-// Each visited element is read through the host's Ui.GetText service, whose
-// runtime profile owns the game-build layout.
+// The first two are values of the host. The beacon counter (the "N/60" entries of the temple) is a text of
+// the game's UI, found by its marker in a bounded search of the UI tree that is spread over many ticks.
+// Never by a fixed path of child indices: a game patch moves the panel, and the counter dies silently.
 #include "../../../POEFixer/plugin_sdk/PluginSDK.h"
 #include <chrono>
 #include <cstdint>
@@ -21,48 +13,43 @@
 
 class ResourceReaders {
 public:
+    // cached: not read this time, the last total read.
     struct HbState { bool ok = false; int32_t total = 0; bool cached = false; };
     struct ItState { bool ok = false; int cur = 0; int max = 0; };
     struct GdState { bool ok = false; int total = 0; bool cached = false; };
 
-    // Call once per frame; rate-limits internally (~6 Hz). allowBeaconSearch
-    // gates only the BFS *re-find* (pass false in town/hideout so idle areas
-    // never pay for tree sweeps); a cached element keeps refreshing regardless.
-    void Tick(const PluginSDK::Context* ctx, bool allowBeaconSearch);
+    // Once per frame. allowBeaconSearch: false in towns and hideouts, which are to cost no search; a
+    // counter found before is still read there. areaCounter: a new area is searched at once.
+    void Tick(const PluginSDK::Context* ctx, bool allowBeaconSearch, uint64_t areaCounter);
     HbState Hiveblood() const { return m_hb; }
-    ItState Incursion() const { return m_it; }  // Atziri beacons (legacy name kept for callers)
-    GdState Gold()      const { return m_gd; }  // character gold (host ServerData read)
+    ItState Incursion() const { return m_it; }  // the Atziri beacons
+    GdState Gold()      const { return m_gd; }
 
-    // Accepts only "<<incursion_temple_tokens>> N/60" (end-anchored, len <= 48).
-    // Bare "N/60" and other resource markers are not beacon identities.
-    // Public + static so it stays testable without a game.
+    // Accepts only the whole text "<<incursion_temple_tokens>> N/60". Public for the tests.
     static bool ParseBeaconText(const std::string& text, int& cur, int& maxv);
 
 private:
     void ReadHiveblood(const PluginSDK::Context* ctx);
     void ReadGold(const PluginSDK::Context* ctx);
     void ReadBeacons(const PluginSDK::Context* ctx, bool allowSearch);
-    // Reads semantic host text; probe remains zero for the existing cache state.
-    bool ProbeElement(const PluginSDK::Context* ctx, uintptr_t el,
-                      int& cur, int& maxv, int& probe) const;
     void ResetSearch();
+    void FoundNothing(std::chrono::steady_clock::time_point now);
 
     HbState m_hb;
     ItState m_it;
     GdState m_gd;
 
-    // Cached beacon element (0 = none) + which string slot matched it.
-    uintptr_t m_itElement = 0;
-    int       m_itProbe   = 0;
+    uintptr_t m_itElement = 0;   // the counter's UI element; 0 = not found
 
-    // Amortized BFS sweep state (a few hundred nodes per tick, so a sweep never
-    // stalls a render frame; a full no-hit sweep spans a handful of ticks).
+    // The search under way, breadth first.
     std::deque<std::pair<uintptr_t, int>> m_bfsQueue;
     int  m_bfsVisited = 0;
     bool m_bfsActive  = false;
 
     std::chrono::steady_clock::time_point m_lastTick{};
-    std::chrono::steady_clock::time_point m_lastBeaconSearch{};
+    // No new search before this: the rest after one without a hit grows within an area.
+    std::chrono::steady_clock::time_point m_nextBeaconSearch{};
+    std::chrono::milliseconds m_beaconRest{};
+    uint64_t m_areaCounter = 0;
     bool m_primed = false;
-    bool m_searchPrimed = false;
 };

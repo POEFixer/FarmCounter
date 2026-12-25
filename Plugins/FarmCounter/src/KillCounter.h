@@ -15,8 +15,15 @@ public:
     int Total()  const { return m_normal + m_magic + m_rare + m_unique + m_rogue; }
 
 private:
-    struct Tracked { PluginSDK::NearbyZone zone = PluginSDK::NearbyZone::None; int rarity = 0; bool rogue = false; };
+    struct Tracked {
+        PluginSDK::NearbyZone zone = PluginSDK::NearbyZone::None;
+        int rarity = 0;
+        bool rogue = false;
+        bool pathRead = false;   // searched for "rogueexiles", once: a monster's path never changes
+        uint32_t seen = 0;       // the update it was last present in
+    };
     int m_normal = 0, m_magic = 0, m_rare = 0, m_unique = 0, m_rogue = 0;
     uint64_t m_lastAreaCounter = 0;
+    uint32_t m_update = 0;
     std::unordered_map<uint32_t, Tracked> m_prev;
 };

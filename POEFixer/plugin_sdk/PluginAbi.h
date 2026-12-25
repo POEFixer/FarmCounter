@@ -1,24 +1,24 @@
-// PluginAbi.h — POEFixer plugin ABI (pure C, v6).
+// PluginAbi.h: the POEFixer plugin ABI (pure C, v6), the binary contract between the host and the
+// plugin DLLs. C++ plugins use the wrapper in PluginSDK.h; this file serves the wrapper and
+// non-C++ bindings.
 //
-// The stable binary contract between the host and plugin DLLs. Plugin authors
-// normally use the C++ wrapper in PluginSDK.h and never touch this file; it is
-// here for the wrapper and for non-C++ bindings.
-//
-// ABI rules (read before editing):
-//   * POD only — no C++ types cross this boundary.
-//   * Layout is frozen. To extend without breaking already-built plugins,
-//     APPEND a field/function at the very END of HostAbi (a vtable the host
-//     owns and the plugin only reads). The host advertises HostAbi::size_bytes
-//     and plugins require the prefix they use; optional tail functions must
-//     be size-checked before the function pointer is read.
-//   * NEVER grow a struct the host fills into a plugin-allocated buffer
-//     (anything passed as `T* out`, or embedded by value inside SnapshotAbi):
-//     the host writes its own sizeof and overruns older plugins. Deliver new
-//     such data through a new tail HostAbi function + its own standalone struct.
-//   * uintptr_t "*_addr" fields are addresses in the GAME process; read them
-//     with MemoryService. "name_addr"/"path_addr" style fields are host-owned
-//     strings — pass to read_string/read_wstring; valid only for the duration
-//     of the call/callback that produced them.
+// Rules (read before editing):
+//   * POD only: no C++ type crosses this boundary.
+//   * The layout is frozen. New functions are APPENDED at the very END of HostAbi, a table the host
+//     owns and the plugin only reads; never inside a service struct it embeds by value.
+//     HostAbi::size_bytes says how much of the table a host has: check that it covers a tail
+//     member before reading its pointer.
+//   * NEVER grow a struct the host fills into a plugin's buffer (a `T* out`, or a struct inside
+//     SnapshotAbi): the host writes its own sizeof and overruns older plugins. New data goes
+//     through a new tail function with its own struct.
+//   * A struct a visitor gets by const pointer survives growth at its end only in one direction: a
+//     plugin built against the longer struct reads past the end of an older host's. Give a new one a
+//     size_bytes (UnveilOptionAbi) or keep it frozen.
+//   * A uintptr_t address field is an address in the GAME process, read through MemoryService,
+//     unless its struct calls it a host-owned string: pass that to read_string (read_wstring for
+//     UTF-16). A string handed to a visitor is valid for that visitor call; a string of a struct
+//     the host fills into a plugin's buffer until this thread's next call of the same function
+//     (older hosts guarantee less: read it at once, on the same thread).
 
 #ifndef POEFIXER_PLUGIN_ABI_H
 #define POEFIXER_PLUGIN_ABI_H
@@ -39,19 +39,13 @@ extern "C" {
 // version differs.
 #define PLUGIN_SDK_VERSION 6
 
-// Host-synthesized inventory id (NOT a game inventory id): the CURRENTLY OPEN
-// Guild Stash tab. The guild tab inventory does not exist in the game's
-// player-inventory list, so the host publishes it under this reserved id; the
-// InventoryService name for it is "GuildStash1". Only the SELECTED guild tab is
-// materialized by the game, so one id covers the whole guild stash — switching
-// tabs republishes it with the new tab's grid/items, and closing the panel
-// removes it from enumerate/get_all. Use this id (or the "GuildStash" name
-// prefix) to tell guild storage apart from the player's own stash tabs.
-// Data-level contract only — no ABI change (added 2026-08-23, SDK stays v6).
+// Host-made inventory id (NOT a game inventory id): the open Guild Stash tab, named "GuildStash1".
+// Tell guild storage from the player's own stash by this id or by the "GuildStash" prefix. The game
+// holds only the selected guild tab in memory, so one id covers the whole guild stash: switching
+// tabs republishes it with the new tab's grid and items, closing the panel removes it.
 #define PSDK_INVENTORY_ID_GUILD_STASH 10002
 
-// The other host-synthesized inventory ids (NOT game inventory ids), each with its
-// InventoryService name. Data-level contract (SDK stays v6).
+// The other host-made inventory ids, each with its InventoryServiceAbi::get_name.
 //   PSDK_INVENTORY_ID_RITUAL_SHOP: the open Ritual shop ("Favours" window), "RitualShop".
 //   PSDK_INVENTORY_ID_NPC_SHOP: the open tab of an NPC shop (the "Buy or Sell" window),
 //     "NpcShop". By id only (get / enumerate_items / read_inventory_snapshot / scan):
@@ -63,6 +57,8 @@ extern "C" {
 //     while a plugin keeps scanning them (a tab whose last reading is more than 5 s old reads
 //     as absent). By id only: enumerate never lists them, as a Ctrl+click takes a listed item
 //     out of the shop.
+//   10004, "ItemContainer" (no constant): the open item window of a chest, by id only, as a
+//     Ctrl+click there takes the item.
 #define PSDK_INVENTORY_ID_RITUAL_SHOP        10001
 #define PSDK_INVENTORY_ID_NPC_SHOP           10003
 #define PSDK_INVENTORY_ID_MERCHANT_TAB_FIRST 10100
@@ -84,7 +80,7 @@ typedef enum {
     PSDK_ENTITY_TYPE_AREA_TRANSITION   = 11,
     PSDK_ENTITY_TYPE_EXPEDITION_MARKER = 12,
     PSDK_ENTITY_TYPE_EXPEDITION_REMNANT = 13,
-    PSDK_ENTITY_TYPE_AZMERI_WISP       = 14,   /* 0.5.5 Azmeri wisp deposit (Flotsam / Wildwood) */
+    PSDK_ENTITY_TYPE_AZMERI_WISP       = 14,   /* Azmeri wisp deposit (Flotsam / Wildwood) */
 } PsdkEntityType;
 
 // Finer entity classification (EntityInfoAbi::entity_subtype).
@@ -141,9 +137,8 @@ typedef enum {
     PSDK_GAME_STATE_DELETE_CHARACTER    = 10,
     PSDK_GAME_STATE_LOADING             = 11,
     PSDK_GAME_STATE_NOT_LOADED          = 12,
-    // PoE2 0.5.x grew a 13th engine state slot (host GameStateTypes::UnknownState).
-    // Appended at the tail — NOT_LOADED stays 12 so already-compiled plugins keep
-    // reading the not-loaded sentinel at its historical value (append-only ABI).
+    // The host's own GameStateTypes numbers these two the other way round (unknown 12, not loaded
+    // 13); Bridge_Game.cpp maps them, so NOT_LOADED stays 12 for plugins already built.
     PSDK_GAME_STATE_UNKNOWN             = 13,
 } PsdkGameState;
 
@@ -170,11 +165,8 @@ typedef enum {
     PSDK_STAT_SOURCE_BUFFS = 1,
 } PsdkStatSource;
 
-// ---------------------------------------------------------------------------
-// Component PODs. Each is filled by the matching ComponentsService::read_* from
-// a component address (see ComponentAddressesAbi). valid==0 means the read
-// failed or the entity lacks that component.
-// ---------------------------------------------------------------------------
+// Component PODs, each filled by the matching ComponentsServiceAbi::read_* from a component address
+// (see ComponentAddressesAbi). valid == 0: the read failed or the entity lacks that component.
 
 // A single resource pool (life/mana/ES).
 typedef struct {
@@ -196,7 +188,7 @@ typedef struct {
     uintptr_t owner_address;
 } LifeAbi;
 
-// World position + model bounds. terrain_height is rounded to 4 decimals.
+// World position + model bounds. terrain_height is rounded to 4 decimals; owner_address is always 0.
 typedef struct {
     int32_t valid;
     float   world_x, world_y, world_z;
@@ -206,7 +198,8 @@ typedef struct {
     uintptr_t owner_address;
 } RenderAbi;
 
-// reaction: raw faction id; is_friendly is the derived convenience flag.
+// reaction: raw faction byte; is_friendly: the player's side (the low seven bits
+// read 1), as the host itself decides it.
 typedef struct {
     int32_t valid;
     int32_t reaction;
@@ -236,7 +229,7 @@ typedef struct {
     int32_t is_used;
 } ShrineAbi;
 
-// Stackable count (current_size of max_size).
+// max_size is the item type's normal stack size, 0 when it could not be read.
 typedef struct {
     int32_t valid;
     int32_t current_size;
@@ -278,7 +271,8 @@ typedef struct {
     int32_t is_blocked;
 } TriggerableBlockageAbi;
 
-// dat_row_addr -> the icon's MinimapIcons.dat row (read_string for its path).
+// dat_row_addr: GAME address of the icon's MinimapIcons.dat row. The row starts with a pointer to
+// the icon's UTF-16 path: read that pointer (MemoryServiceAbi::read), then read_wstring on it.
 typedef struct {
     int32_t valid;
     int32_t _pad;
@@ -291,8 +285,8 @@ typedef struct {
     uintptr_t states_ptr;
 } StateMachineAbi;
 
-// width/height are the item's grid footprint; base_type_name_addr is a host-owned
-// UTF-8 string (the localized display name; desktop 347+, '?'-narrowed before).
+// width/height: the item's grid footprint. base_type_name_addr is a host-owned UTF-8 string, the
+// localized display name (non-ASCII characters are '?' on hosts before desktop 347).
 typedef struct {
     int32_t valid;
     uint8_t width;
@@ -301,7 +295,7 @@ typedef struct {
     uintptr_t base_type_name_addr;
 } BaseAbi;
 
-// Item flags + rarity. Walk the mod text via enumerate_item_mods.
+// rarity: 0 normal, 1 magic, 2 rare, 3 unique. The mods themselves: enumerate_item_mods.
 typedef struct {
     int32_t valid;
     int32_t is_identified;
@@ -316,7 +310,9 @@ typedef struct {
     int32_t crafted_mod_count;
 } ModsAbi;
 
-// Per-entity item-mod summary (InventoryService::read_item_mods_summary).
+// Per-entity item-mod summary (InventoryService::read_item_mods_summary), the same flags as
+// ModsAbi; older hosts always answer 0 for split, mirrored, relic and synthesised. Mirrored is
+// proven on the live client; the other three are given as the game stores them.
 typedef struct {
     int32_t rarity;
     int32_t item_level;
@@ -338,8 +334,8 @@ typedef struct {
     int32_t is_shapeshifted;
 } StatsAbi;
 
-// Animation only. Current-action flags/target are delivered separately via
-// read_actor_action (see ActorActionAbi) so this struct can stay frozen.
+// Animation only; the current action is read_actor_action (ActorActionAbi). animation_name_addr is
+// a host-owned string.
 typedef struct {
     int32_t valid;
     int32_t animation_id;
@@ -347,7 +343,7 @@ typedef struct {
 } ActorAbi;
 
 // A unit's movement route: grid waypoints, node_count valid entries.
-// Filled by HostAbi::read_pathfinding (keyed by entity address).
+// Filled by HostAbi::read_pathfinding from an ENTITY address.
 typedef struct {
     int32_t valid;
     int32_t node_count;
@@ -369,9 +365,10 @@ typedef struct {
 // Filled by HostAbi::read_ground_effect from an ENTITY address — the host
 // resolves the component and its groundeffects.datc64 row. Lets a plugin tell
 // apart the many same-pathed ground effects (Shocked/Ignited/Caustic/...).
-// The *_addr fields are GAME-process addresses of raw UTF-16 strings: resolve
-// with MemoryService::read_wstring (FetchWString); 0 means that column is unset
-// for this variant. The two *_row fields are raw dat-row pointers (valid for the
+// The *_addr fields are host-owned UTF-16 strings (game addresses until desktop
+// 425): resolve with MemoryService::read_wstring (FetchWString), before this
+// thread's next read_ground_effect; 0 means that column is unset for this
+// variant. The two *_row fields are raw dat-row pointers (valid for the
 // session) for advanced cross-referencing.
 typedef struct {
     int32_t   valid;
@@ -385,12 +382,9 @@ typedef struct {
     uintptr_t ground_effect_types_row; // raw groundeffecttypes.datc64 row pointer
 } GroundEffectAbi;
 
-// One monster modifier, read from an ObjectMagicProperties component
-// (HostAbi::enumerate_monster_mods). Lets a plugin identify a monster's rolled
-// mods the instant it spawns — before any related buff is applied. The three
-// *_addr fields are host-owned strings (read via MemoryService / FetchString,
-// valid only for the duration of the visitor call); metadata_addr is empty for
-// non-monster mods. id/hashes map to the Mods.dat Id/HASH16/HASH32 columns.
+// One monster modifier from an ObjectMagicProperties component (HostAbi::enumerate_monster_mods),
+// readable the moment the monster spawns, before any buff it causes. The three *_addr fields are
+// host-owned strings; metadata_addr is empty for a mod that is no monster mod.
 typedef struct {
     uintptr_t id_addr;            // Mods.dat Id, e.g. "MonsterAbyssLightlessFaction1"
     uintptr_t display_name_addr;  // Mods.dat Name (display), e.g. "Abyssal"; localized UTF-8
@@ -419,8 +413,8 @@ typedef struct {
     int32_t valid;
 } BuffsAbi;
 
-// One active/usable skill. Leading fields are v6 original; the trailing block
-// (max_uses onward) is an append from 2026-05-23. name_addr is host-owned.
+// One active/usable skill (enumerate_active_skills). name_addr is host-owned; the four *_addr
+// fields after equipment_info_packed are game addresses. current_size is always 0.
 typedef struct {
     int32_t  current_size;
     int32_t  total_uses;
@@ -437,15 +431,10 @@ typedef struct {
     uintptr_t active_skills_dat_addr;
     uintptr_t granted_effect_stat_sets_per_level_addr;
     uintptr_t skill_details_addr;
-    // Skill-bar placement (append 2026-07-09; ActiveSkillAbi is visitor-delivered
-    // via const*, so tail growth is safe for plugins built against the older
-    // layout). skill_slot_index = 0-based position on the visible main skill bar,
-    // or -1 when the skill is not a directly-socketed skill on that bar (a
-    // command/linked sub-skill, support, ascendancy, or movement skill).
-    // is_on_skill_bar = (skill_slot_index != -1). For each bar slot i, the unique
-    // skill with is_on_skill_bar && skill_slot_index == i is the icon drawn there.
-    // Decoded host-side from equipment_info_packed (see
-    // game_client/components/SkillBarDecode.h).
+    // Place on the visible main skill bar, 0-based; -1 for a skill that is not socketed on that bar
+    // directly (a command / linked sub-skill, a support, an ascendancy or a movement skill).
+    // is_on_skill_bar = (skill_slot_index != -1), and at most one skill answers each slot: the icon
+    // drawn there. The host decodes it from equipment_info_packed (components/SkillBarDecode.h).
     int32_t  skill_slot_index;
     int32_t  is_on_skill_bar;
 } ActiveSkillAbi;
@@ -463,10 +452,9 @@ typedef struct {
     uintptr_t name_addr;
 } BuffAbi;
 
-// Per-entity component addresses; 0 = entity does not have that component.
-// Pass a non-zero field to the matching ComponentsService::read_* call.
-// FROZEN LAYOUT: embedded by value in SnapshotAbi and filled into plugin
-// buffers — do not add fields (see the ABI rules at the top of this file).
+// Per-entity component addresses; 0 = the entity does not have that component.
+// Pass a non-zero field to the matching ComponentsServiceAbi::read_* call.
+// FROZEN: embedded by value in SnapshotAbi and filled into plugin buffers.
 typedef struct {
     uintptr_t render, positioned, life, targetable;
     uintptr_t chest, shrine, player, npc;
@@ -478,9 +466,9 @@ typedef struct {
     uintptr_t triggerable_blockage, omp;
 } ComponentAddressesAbi;
 
-// One entity. grid_x/y are cell coords; world_* are render coords. The three
-// *_addr fields are host-owned strings. address is the entity base (pass to
-// read_pathfinding / read_actor_action and component reads via the comps table).
+// One entity. grid_x/y are grid cells, world_* world units. path_addr and player_name_addr are
+// host-owned UTF-16 strings (read_wstring); tgt_path_addr is unused and reads empty. address is the
+// entity's base: what the calls that take an ENTITY address want.
 typedef struct {
     uint32_t  id;
     int32_t   _pad0;
@@ -527,9 +515,9 @@ typedef struct {
     int32_t  is_valid;
 } VitalsAbi;
 
-// One-shot world snapshot (GameService::get_snapshot). Entities, inventories
-// and buffs are NOT inline here — enumerate them via their services. world_to_
-// screen_matrix is row-major. FROZEN LAYOUT (filled into a plugin buffer).
+// One-shot world snapshot (GameServiceAbi::get_snapshot). Entities, inventories and buffs come from
+// their own services. world_to_screen_matrix is row-major; area_name_addr and area_hash_addr are
+// host-owned strings (read_string). FROZEN: filled into a plugin buffer.
 typedef struct {
     int32_t game_state;
     int32_t current_area_level;
@@ -558,12 +546,14 @@ typedef struct {
     float world_to_screen_matrix[16];
 } SnapshotAbi;
 
-// One inventory cell (InventoryService::enumerate_items). slot_x/y are grid
-// coords. screen_* is the on-screen rect for special tabs whose cells aren't a
-// uniform grid; when screen_valid==0 use grid math (grid_screen + slot*cell).
-// base_type_name_addr / unique_name_addr are host-owned UTF-8 strings in the game
-// client's language (desktop 347+; older hosts '?'-narrowed non-ASCII);
-// path_addr is the ASCII metadata path.
+// One inventory item (enumerate_items, read_inventory_snapshot). slot_x/y are grid cells. screen_*
+// is the item's on-screen rect where the host knows one (tabs whose cells are no uniform grid, shop
+// and chest windows); with screen_valid == 0 it is grid_screen + slot * cell_size of its InventoryAbi.
+// rarity, item_level, required_level, is_identified, is_corrupted and crafted_mod_count are ALWAYS 0
+// here, which keeps a scan cheap: read them per item with read_item_rarity / read_item_mods_summary.
+// base_type_name_addr / unique_name_addr are host-owned UTF-8 strings in the game client's language
+// (non-ASCII characters are '?' on hosts before desktop 347). An identified rare's random name is
+// in unique_name too: a name there is no sign of a unique. path_addr is the ASCII metadata path.
 typedef struct {
     uintptr_t address;
     int32_t   slot_x;
@@ -588,9 +578,8 @@ typedef struct {
     int32_t   screen_valid;
 } InventoryItemAbi;
 
-// A belt flask slot (FlasksService). valid==0 for an empty slot. name_addr /
-// base_type_addr are host-owned UTF-8 strings in the game client's language
-// (desktop 347+); path_addr is the ASCII metadata path.
+// A belt flask slot (FlasksServiceAbi). valid == 0 for an empty slot. name_addr / base_type_addr
+// are host-owned UTF-8 strings in the game client's language, path_addr is the ASCII metadata path.
 typedef struct {
     int32_t   valid;
     uintptr_t entity_address;
@@ -610,8 +599,7 @@ typedef struct {
     uintptr_t path_addr;
 } FlaskAbi;
 
-// A belt charm slot (FlasksService). valid==0 for an empty slot. Strings as in
-// FlaskAbi (localized UTF-8 names, ASCII path).
+// A belt charm slot (FlasksServiceAbi). valid == 0 for an empty slot. Strings as in FlaskAbi.
 typedef struct {
     int32_t   valid;
     uintptr_t entity_address;
@@ -627,7 +615,8 @@ typedef struct {
     uintptr_t path_addr;
 } CharmAbi;
 
-// Inventory metadata (InventoryService::get). Items via enumerate_items.
+// Inventory metadata (InventoryServiceAbi::get); its items come from enumerate_items.
+// server_request_counter is the game's change counter of the inventory; 0 on hosts up to desktop 425.
 typedef struct {
     int32_t   inventory_id;
     int32_t   total_boxes_x;
@@ -639,9 +628,9 @@ typedef struct {
     int32_t   grid_valid;
 } InventoryAbi;
 
-// One mod (enumerate_item_mods). generation_type: 1=prefix 2=suffix 3=implicit.
-// The *_addr fields are host-owned strings: name/stat_key/id are ASCII ids,
-// affix_name is the localized affix name in UTF-8 (desktop 347+).
+// One mod (enumerate_item_mods). generation_type: 1=prefix 2=suffix 3=implicit. The *_addr fields
+// are host-owned strings: name and stat_key are the same text, the mod's first stat key (ASCII, not
+// display text); affix_name is the localized affix name in UTF-8.
 typedef struct {
     int32_t generation_type;
     float   value0;
@@ -649,14 +638,13 @@ typedef struct {
     uintptr_t name_addr;
     uintptr_t stat_key_addr;
     uintptr_t affix_name_addr;
-    // --- APPEND-ONLY (mod identity; disambiguates mods that share a stat key and
-    //     drives the radius-jewel wrapper). Passed by const ptr per visitor callback,
-    //     so older plugins safely read only the prefix above. Maps to Mods.dat. ---
-    uintptr_t id_addr;   // Mods.dat Id, e.g. "JewelRadiusCooldownSpeed"; 0 if unset
-    uint32_t  hash32;    // Mods.dat HASH32 (primary catalog key)
+    // Identity: many mods share a stat key, so tell mods apart by these two (Mods.dat).
+    uintptr_t id_addr;   // Mods.dat Id, e.g. "JewelRadiusCooldownSpeed"; "" if unset
+    uint32_t  hash32;    // Mods.dat HASH32
 } ModAbi;
 
-// One UI element (UiService::read). string_id_addr is host-owned.
+// One UI element (UiServiceAbi::read). string_id_addr is the GAME address of the element's
+// std::wstring with its localized text: read it with read_std_wstring, or call get_text.
 typedef struct {
     uintptr_t parent_addr;
     int32_t   child_count;
@@ -681,7 +669,7 @@ typedef struct {
     int32_t is_visible;
 } MapTransformAbi;
 
-// A loaded terrain tile location (TerrainService::enumerate_tgt_locations).
+// A loaded terrain tile location (enumerate_tgt_locations). path_addr is a host-owned string.
 typedef struct {
     int32_t tile_x;
     int32_t tile_y;
@@ -690,11 +678,10 @@ typedef struct {
     uintptr_t path_addr;
 } TgtLocationAbi;
 
-// Owning view over a walkable-grid snapshot. The buffer is 4-bit packed, two
-// cells per byte: row gy starts at gy * (width / 2), an even gx is the low
-// nibble and an odd gx the high one, non-zero = walkable; `width` counts cells
-// (two per byte), `height` rows. Call release(opaque) (the C++ wrapper does
-// this for you) before the next snapshot/area change.
+// Owning view over a walkable-grid snapshot. The buffer is 4-bit packed, two cells per byte: row gy
+// starts at gy * (width / 2), an even gx is the low nibble and an odd gx the high one, non-zero =
+// walkable; `width` counts cells, `height` rows. The buffer lives until release(opaque) (the C++
+// wrapper calls it); a new area has a new buffer, so take a new handle then.
 typedef struct {
     const uint8_t* data;
     int32_t width;
@@ -703,7 +690,7 @@ typedef struct {
     void (*release)(void*);
 } WalkableGridHandleAbi;
 
-// Owning view over a height-grid snapshot (1 float/cell). See WalkableGrid.
+// Owning view over a height-grid snapshot, one float per cell, row-major. Released the same way.
 typedef struct {
     const float* data;
     int32_t width;
@@ -712,8 +699,8 @@ typedef struct {
     void (*release)(void*);
 } HeightGridHandleAbi;
 
-// Visitor callbacks. Return non-zero to continue iterating, 0 to stop early.
-// The pointers/strings passed in are valid ONLY for the duration of the call.
+// Visitor callbacks. Return non-zero to continue iterating, 0 to stop early. Every pointer and
+// string passed in is valid ONLY for the duration of the call: copy it to keep it.
 typedef int32_t (*PsdkEntityVisitorFn)(const EntityInfoAbi* e,
                                          const ComponentAddressesAbi* comps,
                                          void* userdata);
@@ -721,13 +708,11 @@ typedef int32_t (*PsdkInventoryVisitorFn)(const InventoryAbi* inv, void* userdat
 typedef int32_t (*PsdkInventoryItemVisitorFn)(const InventoryItemAbi* item, void* userdata);
 typedef int32_t (*PsdkModVisitorFn)(const ModAbi* mod, PsdkModKind mod_kind, void* userdata);
 
-// One rendered area/map modifier line (HostAbi::enumerate_area_mods). `text` is
-// a host-owned UTF-8 string valid only during the callback — copy it to keep it.
+// One rendered area/map modifier line, UTF-8 (HostAbi::enumerate_area_mods).
 typedef int32_t (*PsdkAreaModVisitorFn)(uint32_t stat_row_index, int32_t value,
                                         const char* text, void* userdata);
 
 // One area/map modifier line with its stat identity (HostAbi::enumerate_area_mods_ex).
-// Both strings are host-owned and valid only during the callback — copy to keep.
 // Frozen: new per-mod data comes through a new HostAbi tail function.
 typedef struct {
     uint32_t    stat_row_index;  // runtime stat key = Stats.dat row index + 1 (the
@@ -742,9 +727,8 @@ typedef struct {
 } AreaModAbi;
 typedef int32_t (*PsdkAreaModExVisitorFn)(const AreaModAbi* mod, void* userdata);
 
-// One generated room of the current area (HostAbi::enumerate_area_rooms): the
-// AreaGraph rooms the host Radar matches its room targets (room_targets.json
-// RoomPattern) against. `name` is host-owned and valid only during the callback.
+// One generated room of the current area (HostAbi::enumerate_area_rooms): the AreaGraph rooms the
+// host Radar matches its room targets (room_targets.json RoomPattern) against.
 // Frozen: new per-room data comes through a new HostAbi tail function.
 typedef struct {
     const char* name;            // room resource path, UTF-8, e.g.
@@ -814,9 +798,12 @@ typedef int32_t (*PsdkAreaRoomVisitorFn)(const AreaRoomAbi* room, void* userdata
 #define PSDK_GAMEPAD_STATUS_KEYBOARD_MODE          3   // the game is in mouse / keyboard mode
 #define PSDK_GAMEPAD_STATUS_READY                  4   // pulses reach the game's controller now
 #define PSDK_GAMEPAD_STATUS_UNSUPPORTED_BUILD      5   // this game build is not verified for it
-#define PSDK_GAMEPAD_STATUS_BUSY                   6   // another POEFixer owns the game's output
+#define PSDK_GAMEPAD_STATUS_BUSY                   6   // temporarily busy, resumes by itself: the host is still
+                                                       // checking the game or finishing a change, or another
+                                                       // POEFixer owns the game's output
 #define PSDK_GAMEPAD_STATUS_ERROR                  7   // controller output failed (it recovers)
-#define PSDK_GAMEPAD_STATUS_UNSUPPORTED_CONTROLLER 8   // the selected controller is not XInput
+#define PSDK_GAMEPAD_STATUS_UNSUPPORTED_CONTROLLER 8   // only hosts before desktop 374: the selected controller
+                                                       // was not XInput
 #define PSDK_GAMEPAD_STATUS_FOREIGN_HOOK           9   // another tool modifies controller input
 #define PSDK_GAMEPAD_STATUS_INCOMPATIBLE_BRIDGE   10   // an old controller bridge: restart the game
 #define PSDK_GAMEPAD_STATUS_NOT_IN_FRONT          11   // ready, but another window is in front (POEFixer's
@@ -844,11 +831,9 @@ typedef int32_t (*PsdkAreaRoomVisitorFn)(const AreaRoomAbi* room, void* userdata
 #define PSDK_LISTING_PRICE_EABO  4   // "=a/b/o"
 #define PSDK_LISTING_PRICE_SKIP  5   // "~skip"  never priced: HAS_PRICE is never set with it
 
-// One stash object of the current area (HostAbi::enumerate_stash_objects), from
-// the host's stash-object list: every entity whose path names a stash of either
-// domain, those the entity list drops (invalid flag) included. `path` is
-// host-owned and valid only during the callback. Frozen: new per-object data
-// comes through a new HostAbi tail function.
+// One stash object of the current area (HostAbi::enumerate_stash_objects), from the host's
+// stash-object list: every entity whose path names a stash of either domain, those the entity list
+// drops (invalid flag) included. Frozen: new data comes through a new HostAbi tail function.
 typedef struct StashObjectAbi {
     uint32_t    entity_id;
     int32_t     domain;          // PSDK_STASH_DOMAIN_OWN / _GUILD
@@ -863,9 +848,8 @@ typedef struct StashObjectAbi {
 } StashObjectAbi;
 typedef int32_t (*PsdkStashObjectVisitorFn)(const StashObjectAbi* obj, void* userdata);
 
-// One skill an item grants (HostAbi::enumerate_item_granted_skills): a skill gem the
-// item carries, such as the skill an amulet rolled or the one a staff or a sceptre
-// grants. `path` and `name` are host-owned and valid only during the callback.
+// One skill an item grants (HostAbi::enumerate_item_granted_skills): a skill gem the item carries,
+// such as the skill an amulet rolled or the one a staff or a sceptre grants.
 // Frozen: new per-skill data comes through a new HostAbi tail function.
 typedef struct GrantedSkillAbi {
     uintptr_t   gem_entity;      // the gem's entity; changes whenever the game re-sends the item
@@ -880,9 +864,7 @@ typedef int32_t (*PsdkGrantedSkillVisitorFn)(const GrantedSkillAbi* skill, void*
 // One offer of the Well of Souls window (HostAbi::enumerate_unveil_options): a modifier the game
 // offers, after Reveal, for the item in the well's slot. Unlike the frozen visitor structs above,
 // this one may grow at its end: the host sets size_bytes to the sizeof of its own UnveilOptionAbi,
-// and a reader trusts a field only when the field lies wholly within size_bytes (a plugin built
-// against a newer SDK than the host's treats the fields past it as absent). `id` and `affix_name`
-// are host-owned and valid only during the callback.
+// and a reader trusts a field only when the field lies wholly within size_bytes.
 typedef struct UnveilOptionAbi {
     uint32_t    size_bytes;        // sizeof(UnveilOptionAbi) as the host was built
     int32_t     index;             // the game's option number, 0-based, in display order
@@ -904,9 +886,8 @@ typedef struct UnveilOptionAbi {
 } UnveilOptionAbi;                 // 96 bytes
 typedef int32_t (*PsdkUnveilOptionVisitorFn)(const UnveilOptionAbi* option, void* userdata);
 
-// One tab of an open stash panel (HostAbi::enumerate_stash_tabs), or the
-// control that opens the tab list (its list_toggle out parameter). `name` is
-// host-owned and valid only during the callback (the toggle's is a static "").
+// One tab of an open stash panel (HostAbi::enumerate_stash_tabs), or the control that opens the tab
+// list (its list_toggle out parameter, whose name is a static "").
 // Frozen: the toggle form is filled into a plugin-owned buffer.
 typedef struct StashTabAbi {
     int32_t     index;           // position in the tab list (0-based); -1 for the toggle
@@ -921,10 +902,9 @@ typedef int32_t (*PsdkStashTabVisitorFn)(const StashTabAbi* tab, void* userdata)
 typedef int32_t (*PsdkBuffVisitorFn)(const BuffAbi* buff, void* userdata);
 typedef int32_t (*PsdkActiveSkillVisitorFn)(const ActiveSkillAbi* s, void* userdata);
 typedef int32_t (*PsdkStatVisitorFn)(int32_t key, int32_t value, PsdkStatSource source_kind, void* userdata);
-// Per-skill evaluated stat visitor (enumerate_skill_stats). set_index groups
-// pairs into the stat sets the skill was evaluated with (0-based, in emission
-// order); stat_id = Stats.dat ROW INDEX + 1 (the game's runtime stat key —
-// same +1 bias as atlas content tokens), ascending within one set.
+// One stat of a skill (enumerate_skill_stats). set_index groups the pairs into the stat sets the
+// skill was evaluated with (0-based, in emission order); stat_id is the game's runtime stat key, the
+// Stats.dat ROW INDEX + 1, ascending within one set.
 typedef int32_t (*PsdkSkillStatVisitorFn)(int32_t set_index, int32_t stat_id, int32_t value, void* userdata);
 typedef int32_t (*PsdkTgtVisitorFn)(const TgtLocationAbi* loc, void* userdata);
 typedef int32_t (*PsdkFlaskVisitorFn)(const FlaskAbi* item, void* userdata);
@@ -932,10 +912,8 @@ typedef int32_t (*PsdkCharmVisitorFn)(const CharmAbi* item, void* userdata);
 typedef int32_t (*PsdkUiChildVisitorFn)(uintptr_t child_addr, int32_t index, void* userdata);
 typedef void    (*PsdkEventCallbackFn)(void* userdata);
 
-// ---------------------------------------------------------------------------
-// Service vtables. Every call is SEH-guarded host-side: a bad read returns 0 /
-// valid==0 rather than crashing. Grouped into HostAbi below.
-// ---------------------------------------------------------------------------
+// Service vtables, embedded in HostAbi below. The host guards every call: a bad address answers 0 or
+// valid == 0, it never crashes.
 
 // Top-level game/world state and the per-frame snapshot.
 typedef struct {
@@ -951,8 +929,9 @@ typedef struct {
     void  (*get_screen_size)(float* out_w, float* out_h);
 } GameServiceAbi;
 
-// Enumerate / look up entities. watch() keeps an entity's component map fresh
-// for cross-frame reads. out_* params are filled into caller-owned buffers.
+// Enumerate / look up entities. watch() only marks an id until the game detaches: is_watched() then
+// answers whether that entity has been seen in the area. get_watched_components() answers for every
+// entity of the current list, watched or not.
 typedef struct {
     void    (*enumerate)(PsdkEntityVisitorFn cb, void* userdata);
     int32_t (*find_by_id)(uint32_t id, EntityInfoAbi* out_e,
@@ -997,9 +976,13 @@ typedef struct {
     void (*enumerate_item_mods)(uintptr_t mods_addr, PsdkModVisitorFn cb, void* ud);
 } ComponentsServiceAbi;
 
-// Inventories and item details. scan() requests a (cheap, async) refresh; the
-// read_item_* string getters use the query-then-fill convention: call with
-// buf=NULL to get the required size, then again with a sized buffer.
+// Inventories and item details. scan(id) asks for an asynchronous refresh (-1 = every inventory):
+// read the result a few frames later. Requests are ignored while the host's crafting automation runs.
+// get_name's pointer is valid until this thread's next get_name call. The read_item_* string getters
+// use the query-then-fill convention: the answer is the text's size with its NUL, so 1 is an empty
+// text (or one that could not be read), and 0 means there was nothing to read it from (no item, no
+// game). buf is written only when the whole text fits; too small, or NULL, it is left untouched. Each
+// call reads the text anew, so it may change between two calls: go by the last answer.
 typedef struct {
     void    (*scan)(int32_t inventory_id);
     int32_t (*get)(int32_t inventory_id, InventoryAbi* out);
@@ -1024,10 +1007,9 @@ typedef struct {
 // One UI element's screen rect; ok==0 means the element could not be projected.
 typedef struct { float x, y, w, h; int32_t ok; } PsdkScreenRectAbi;
 
-// Walk the game's UI tree. follow_path indexes child-by-child from a root;
-// the string getters use the query-then-fill convention (buf=NULL for size).
-// get_string_id and get_text return the element's localized display text as
-// UTF-8 bytes; they do not return the locale-independent control name.
+// Walk the game's UI tree. follow_path indexes child by child from a root. get_string_id and
+// get_text are the same call: the element's localized display text as UTF-8, by the string rules of
+// InventoryServiceAbi; the locale-independent control name is HostAbi::ui_get_control_name.
 typedef struct {
     int32_t (*read)(uintptr_t addr, UiElementAbi* out);
     void    (*enumerate_children)(uintptr_t addr, PsdkUiChildVisitorFn cb,
@@ -1043,14 +1025,13 @@ typedef struct {
     uintptr_t (*get_game_ui_root)(void);
     uintptr_t (*get_ui_root)(void);
     int32_t (*get_cull_value)(void);
-    // string_id is UTF-8 and is compared with each direct child's StringId as
-    // UTF-8 - the form get_string_id / get_text return (desktop 347+; older hosts
-    // compared a '?'-narrowed StringId, so a non-ASCII id never matched).
+    // The direct child of `parent` whose localized text equals string_id (UTF-8; hosts before
+    // desktop 347 never match a non-ASCII one), 0 when there is none.
     uintptr_t (*find_panel_by_string_id)(uintptr_t parent, const char* string_id);
 } UiServiceAbi;
 
-// Project coordinates to screen. All return 0 if the point is off-screen / the
-// relevant map isn't visible.
+// Project coordinates to screen. world_to_screen returns 0 for a point off the screen or behind the
+// camera. The map calls return 0 while that map is not shown; they do not clip to its picture.
 typedef struct {
     int32_t (*world_to_screen)(float wx, float wy, float wz,
                                   float* sx, float* sy);
@@ -1062,22 +1043,22 @@ typedef struct {
     void    (*get_mini_map_transform)(MapTransformAbi* out);
 } RenderServiceAbi;
 
-// Terrain queries. The grid handles own a snapshot — release before re-pinning.
+// Terrain queries.
 typedef struct {
     void  (*get_walkable_grid)(WalkableGridHandleAbi* out);
     void  (*get_height_grid)(HeightGridHandleAbi* out);
-    // One grid cell of the packed walkable grid (1 = walkable). Hosts that
-    // predate enumerate_area_rooms read the wrong byte; on those, decode
-    // get_walkable_grid instead.
+    // One cell of the packed walkable grid (1 = walkable). Hosts without enumerate_area_rooms read
+    // the wrong byte: decode get_walkable_grid on those.
     int32_t (*is_walkable)(int32_t gx, int32_t gy);
     float (*get_terrain_height)(int32_t gx, int32_t gy);
     float (*get_world_to_grid_convertor)(void);
     void  (*enumerate_tgt_locations)(PsdkTgtVisitorFn cb, void* ud);
 } TerrainServiceAbi;
 
-// Raw game-memory reads. The string getters use the query-then-fill convention
-// (buf=NULL for required size). read_std_vector: pass element_size and the
-// in/out count (in = buffer capacity, out = elements available).
+// Raw game-memory reads. The string getters follow the string rules of InventoryServiceAbi, their
+// sizes counted in characters. read_std_vector: *in_out_count is the buffer's capacity in elements on
+// entry and the number of elements COPIED on return, never more than the capacity: when the two are
+// equal the vector may hold more, so ask again with a larger buffer.
 typedef struct {
     int32_t (*read)(uintptr_t addr, void* buf, size_t size);
     size_t  (*read_string)(uintptr_t addr, char* buf, size_t bufsize);
@@ -1091,28 +1072,32 @@ typedef struct {
     uintptr_t (*get_pattern_address)(const char* pattern_name);
 } MemoryServiceAbi;
 
-// level is "info" / "warn" / "error".
+// level is "debug" / "info" / "warning" (or "warn") / "error" in any case; anything else logs as info.
 typedef struct {
     void (*log)(const char* level, const char* message);
 } LogServiceAbi;
 
-// Subscribe to host events; keep the token to unsubscribe (also auto-cleared
-// on unload). The callback runs on the host thread that raised the event.
+// Host events. subscribe answers a token (0 = refused); pass it to unsubscribe, normally when the
+// plugin is disabled. A subscription left behind lives until the plugin is unloaded, and hosts up to
+// desktop 425 call it also while the plugin is off. FRAME runs on the render thread, the other kinds on
+// the host's game-reader thread. unsubscribe waits (at most 2 s) for a call running on another thread.
 typedef struct {
     uint64_t (*subscribe)(PsdkEventKind event_kind, PsdkEventCallbackFn cb,
                               void* userdata);
     void     (*unsubscribe)(uint64_t token);
 } EventsServiceAbi;
 
-// Per-plugin overlay requests. plugin_token is any stable per-plugin pointer
-// (e.g. `this`); the host auto-clears a plugin's requests on unload.
+// Per-plugin overlay requests. plugin_token is the Plugin* the host created; the requests are dropped
+// when the plugin is disabled or unloaded. set_include_sleeping_entities adds the entities in the
+// Useless state (an opened chest) to the entity list; the game's sleeping-entity map is
+// HostAbi::set_entity_scan_flags.
 typedef struct {
     void (*set_include_sleeping_entities)(void* plugin_token, int32_t enable);
     void (*set_wants_overlay_input)(void* plugin_token, int32_t enable);
 } OverlayServiceAbi;
 
-// Convenience access to the utility belt (life/mana flasks + charms). Empty
-// slots come back with valid==0. Slot counts are 2 flasks / 3 charms today.
+// The utility belt: life / mana flasks and charms. Empty slots come back with valid == 0. Take the
+// number of slots from the *_slot_count calls (2 flasks, 3 charms; 0 before the first snapshot).
 typedef struct {
     int32_t (*get_flask)(int32_t slot, FlaskAbi* out);
     int32_t (*get_charm)(int32_t slot, CharmAbi* out);
@@ -1122,9 +1107,8 @@ typedef struct {
     int32_t (*charm_slot_count)(void);
 } FlasksServiceAbi;
 
-// Item prices from the host PriceService (poe.ninja by default, poe2scout as the
-// alternative — Settings → Prices). lookup_price returns 1
-// when the name resolved; out fields are in chaos / divine / exalted units.
+// Item prices from the host's price database. lookup_price returns 1 when the name has a price;
+// chaos / divine / exalt are the same price in three currencies.
 typedef struct { int32_t found; float chaos; float divine; float exalt; char category[32]; } PriceResultAbi;
 typedef struct { int32_t loaded; int32_t total_items; float divine_in_chaos;
                  float exalted_in_chaos; int32_t cats_ok, cats_pending, cats_failed; } PriceStatusAbi;
@@ -1134,23 +1118,19 @@ typedef struct {
     void    (*get_status)(PriceStatusAbi* out);
 } PricesServiceAbi;
 
-// Runeshape devices (Expedition2Encounter) resolved by RuneshapeResolver.
-// One reward slot per recipe; reward_count / best_index live in RuneshapeAbi
-// so the visitor can pre-allocate. enumerate_rewards passes rewards for the
-// matching entity_id — call after enumerate_runeshapes per item.
+// Runeshape devices (Expedition2Encounter) as the host resolved them. A device has one reward per
+// recipe: enumerate_rewards visits the rewards of the device whose entity_id is given, sorted by total
+// price, highest first. Both structs are passed by const pointer.
 typedef struct {
     char    name[48];
     int32_t count;
     float   unit_chaos;
     float   total_chaos;
     int32_t priced;
-    // --- APPEND-ONLY (rune propagation, 0.5.4). Passed by const ptr per visitor
-    //     callback, so older plugins safely read only the prefix above. ---
     char    propagating_runes[64];  // rune(s) at this recipe's propagating slot(s); "" if none
     int32_t propagating_count;      // number of propagating runes for this reward
     int32_t propagating_has_rare;   // 1 if any propagating rune is rare (idx 23-32)
-    // --- APPEND-ONLY (rune weights) ---
-    int32_t combo_weight;           // sum of user per-rune weights over this recipe's slots
+    int32_t combo_weight;           // sum of the user's per-rune weights over this recipe's slots
     int32_t recipe_size;            // number of rune slots in this recipe
 } RuneshapeRewardAbi;
 
@@ -1161,20 +1141,16 @@ typedef struct {
     int32_t  hole_count;
     char     anchor_name[32];
     int32_t  reward_count;
-    int32_t  best_index;
-    // --- APPEND-ONLY (rune propagation, 0.5.4) ---
+    int32_t  best_index;             // the reward to show first; -1 = none has a price
     int32_t  propagating_slots[4];   // raw propagating slot indices; unused entries = -1
     int32_t  propagating_slot_count; // number of valid entries in propagating_slots (0..4)
-    // --- APPEND-ONLY (rune weights) ---
     int32_t  combo_weight;           // best recipe-combination weight at this station
-    // --- APPEND-ONLY (anchor rune identity) ---
     int32_t  anchor_rune_idx;        // Expedition2Runes row of the anchor rune; -1 = anchor-less unique
     int32_t  anchor_pos;             // anchor slot position (0-based, < hole_count)
-    // --- APPEND-ONLY (completion state) ---
     int32_t  completed;              // 1 = collected or broken/unavailable (host hides it on the radar)
-    // --- APPEND-ONLY (best recipe composition) ---
     int32_t  best_rune_count;        // valid entries in best_runes (0 = unknown, show anchor only)
-    int32_t  best_runes[12];         // per-slot rune idx of the best-priced recipe; -1 = empty slot
+    int32_t  best_runes[12];         // per-slot rune idx of the best-priced recipe (the one with the
+                                     // best weight when none has a price); -1 = empty slot
 } RuneshapeAbi;
 
 typedef int32_t (*PsdkRuneshapeVisitorFn)(const RuneshapeAbi*, void*);
@@ -1185,41 +1161,38 @@ typedef struct {
     void (*enumerate_rewards)(uint64_t entity_id, PsdkRuneshapeRewardVisitorFn cb, void* ud);
 } RuneshapeServiceAbi;
 
-// ---- Atlas service ----------------------------------------------------------
-// Live endgame-atlas panel data (nodes / per-anchor adjacency / selection
-// vectors / Rite line seed / eligibility weights), read host-side through the
-// GameLibrary atlas offsets — the same single source the built-in Atlas
-// overlay uses — so atlas plugins (ForetoldRewards) need no raw memory reads.
-// Every call resolves the panel fresh (mouse UI path, controller hint
-// fallback) and yields nothing when the panel is absent.
+// Atlas service: live endgame-atlas panel data, read by the host through the same offsets as its own
+// Atlas overlay. Every call finds the panel anew (mouse UI, else controller UI) and yields nothing
+// when there is none.
 
-// Per-node detail mask for enumerate_nodes. BASIC costs ONE bulk read for the
-// whole node vector; RECORD/UISTATE add one small read per node and NAME a
-// multi-hop string walk per node — request only what the call site needs.
+// Per-node detail mask of enumerate_nodes. BASIC costs ONE bulk read for the whole node vector;
+// RECORD and UISTATE add one small read per node, NAME several reads per node: ask only for what the
+// call site needs.
 typedef enum {
     PSDK_ATLAS_NODE_BASIC   = 0,        // grid + ui_addr + extra_addr only
     PSDK_ATLAS_NODE_RECORD  = 1 << 0,   // + marker / flags (ExtraPtr record)
     PSDK_ATLAS_NODE_UISTATE = 1 << 1,   // + biome / map_state (node UI element)
-    PSDK_ATLAS_NODE_NAME    = 1 << 2,   // + name (WorldAreas row walk — expensive)
+    PSDK_ATLAS_NODE_NAME    = 1 << 2,   // + name (WorldAreas row walk, expensive)
     PSDK_ATLAS_NODE_ALL     = 0x7,
 } PsdkAtlasNodeDetail;
 
 typedef struct {
-    int32_t   grid_x;           // AtlasNodes grid coords — stable per map (node
-    int32_t   grid_y;           //   ADDRESSES churn every frame; grids do not)
+    int32_t   grid_x;           // AtlasNodes grid coords: stable per map, while the node
+    int32_t   grid_y;           //   ADDRESSES change every frame
     uintptr_t ui_addr;          // node UI widget (screen-rect target); may be 0
     uintptr_t extra_addr;       // per-node data record (marker/flags home); may be 0
-    uint32_t  marker;           // RECORD: Rite line-map type. 0 = not a line map /
-                                //   entry not yet loaded; 0x47B = line map with NO
-                                //   foretold reward; other non-zero = reward map
-    uint32_t  flags;            // RECORD: bit0 = AccessibleNow, bit1 = Completed
+    uint32_t  marker;           // RECORD: Rite line-map type up to PoE2 0.5 (0 = no line map or not
+                                //   loaded, 0x47B = line map without a foretold reward, else a
+                                //   reward map); since 1.0 it reads 0 on every node: never rely on it
+    uint32_t  flags;            // RECORD: raw type / icon byte, no progress flags: that is map_state
     int32_t   biome;            // UISTATE: EndGameMapBiomes _rid (9 = Breach Stronghold)
-    int32_t   map_state;        // UISTATE: low 2 bits; bit1 = completed ("Map Attempted")
+    int32_t   map_state;        // UISTATE: low 2 bits are the state, 0 unavailable, 1 available,
+                                //   2 completed + available, 3 completed + unavailable; mask off the rest
     char      name[64];         // NAME: UTF-8 display name; "" when unresolved
 } AtlasNodeAbi;
 
-// One per-anchor adjacency entry (the Rite "conn table"). Slot ORDER is
-// preserved and meaningful: the reward fn's neighbour rank derives from it.
+// One per-anchor adjacency entry (the Rite "conn table"). Slot ORDER is preserved and matters: the
+// reward function's neighbour rank derives from it.
 typedef struct {
     int32_t key_x, key_y;       // anchor map grid
     int32_t neighbor_count;     // valid entries below (0..5); unused slots dropped
@@ -1228,7 +1201,7 @@ typedef struct {
 } AtlasConnAbi;
 
 typedef struct { int32_t x, y; } AtlasGridAbi;                 // one selection-vector grid
-typedef struct { int32_t key; int32_t value; } AtlasWeightAbi; // one RAW weight row (keys repeat — dedup-sum client-side)
+typedef struct { int32_t key; int32_t value; } AtlasWeightAbi; // one RAW weight row (keys repeat: sum them)
 
 typedef int32_t (*PsdkAtlasNodeVisitorFn)(const AtlasNodeAbi*, void*);
 typedef int32_t (*PsdkAtlasConnVisitorFn)(const AtlasConnAbi*, void*);
@@ -1236,46 +1209,36 @@ typedef int32_t (*PsdkAtlasGridVisitorFn)(const AtlasGridAbi*, void*);
 typedef int32_t (*PsdkAtlasWeightVisitorFn)(const AtlasWeightAbi*, void*);
 
 typedef struct {
-    // --- FROZEN (2026-07-07): `HostAbi::sekhema` was appended after
-    //     `HostAbi::atlas`, so appending here would shift it. Extend via new
-    //     HostAbi tail functions instead. ---
-    // Atlas panel address (0 = panel absent / not in game). Also usable as the
-    // panel-change signal: stable while the panel object lives.
+    // FROZEN, like every service struct embedded in HostAbi.
+    // Atlas panel address (0 = no panel / not in game), stable while the panel object lives: also the
+    // signal that the panel changed.
     uintptr_t (*get_panel)(void);
     // Visit every atlas node. detail = PsdkAtlasNodeDetail bit mask.
     void (*enumerate_nodes)(int32_t detail, PsdkAtlasNodeVisitorFn cb, void* ud);
-    // Visit the per-anchor adjacency table (Rite line connectivity; viewport-
-    // dependent — it grows/shrinks with the loaded atlas region).
+    // Visit the per-anchor adjacency table (Rite line connectivity). It covers the loaded atlas
+    // region, so it grows and shrinks with the view.
     void (*enumerate_connections)(PsdkAtlasConnVisitorFn cb, void* ud);
-    // Visit a selection vector: which = 0 -> A (revealed Rite-line "purple"
-    // maps), which = 1 -> B (selected anchors, in pick order).
+    // Visit a selection vector: which = 0 -> A, which = 1 -> B (picked anchors, in pick order). With a
+    // Rite line active (get_line_seed != 0) A holds the line's maps the game offers; without one, the
+    // valid targets of an item's "Select N maps" view; A is empty while no such view is open.
     void (*get_selection)(int32_t which, PsdkAtlasGridVisitorFn cb, void* ud);
     // Rite reward-selection seed (non-zero only while a Rite line is active on
     // the open atlas). Returns 1 + writes *out when the panel resolved, else 0.
     int32_t (*get_line_seed)(uint32_t* out);
-    // Visit the raw eligibility-weight rows (panel -> server data -> gold data
-    // -> weights vector). The path-cap stat id is key 26379 (0.5.4).
+    // Visit the raw eligibility-weight rows. A key is a runtime stat key (Stats.dat row + 1), so the
+    // keys move with every patch that inserts rows.
     void (*enumerate_weights)(PsdkAtlasWeightVisitorFn cb, void* ud);
-    // Resolve one node's display name (ui_addr = AtlasNodeAbi::ui_addr) into a
-    // UTF-8 buffer — the cheap lazy alternative to PSDK_ATLAS_NODE_NAME.
-    // Returns the length written (excl. NUL), or 0 when unresolved.
+    // One node's display name (ui_addr = AtlasNodeAbi::ui_addr) into a UTF-8 buffer, the cheap
+    // alternative to PSDK_ATLAS_NODE_NAME. Returns the length written (excl. NUL), 0 when unresolved.
     int32_t (*get_node_name)(uintptr_t ui_addr, char* out, int32_t out_size);
 } AtlasServiceAbi;
 
-// ---- Sekhema service --------------------------------------------------------
-// Trial of the Sekhemas floor-map data (FloorData room graph / choices /
-// content FK rows) plus the StateMachine flag reads trial objects need, read
-// host-side through the GameLibrary SekhemaTrial / DatTable / StateMachine
-// offsets — so trial plugins (SekhemaHelper) carry no raw memory offsets.
-// The graph calls take the trial panel UI address explicitly: plugins keep
-// their own panel discovery (UI paths / BFS probing via probe_floor), or use
-// get_panel for the host's direct child-index resolution. The fail-closed
-// bounds live host-side: layers/rooms accepted in [1,64]/[0,64], connections
-// capped at 16, content entries at 512.
+// Sekhema service: the Trial of the Sekhemas floor map (room graph / choices / content rows) plus the
+// StateMachine flags trial objects need. The graph calls take the trial panel's UI address: get_panel
+// answers the host's, or a plugin finds it itself with probe_floor. Bounds: 1-64 layers, at most 64
+// rooms a layer, 16 connections a room, 512 content entries.
 
-// Floor header: dynamic per-run state (one get_floor call) + the per-layer
-// room counts of the static graph. layer_count trusts room_counts/choices up
-// to 64 entries.
+// Floor header: the per-run state plus the per-layer room counts of the static graph.
 typedef struct {
     int32_t   valid;            // 1 = FloorData resolved (layer_count in [1, 64])
     int32_t   layer_count;
@@ -1294,10 +1257,9 @@ typedef struct {
     uint8_t connections[16];    // room indices in the NEXT layer
 } SekhemaRoomAbi;
 
-// One resolved content FK pair. Both strings are resolved unconditionally;
-// dispatch on table_path and read only the field meaningful for that table
-// (SanctumRooms -> row_id, SanctumPersistentEffects -> row_name) — the other
-// may hold noise where the row layout differs. All strings UTF-8, truncated.
+// One resolved content FK pair. Both strings are always read; dispatch on table_path and use only the
+// one that table has (SanctumRooms -> row_id, SanctumPersistentEffects -> row_name): the other may
+// hold noise. All strings are UTF-8, cut to fit.
 typedef struct {
     uintptr_t row_addr;         // DAT row object (identity/change signal)
     uintptr_t table_addr;       // DAT table object
@@ -1306,9 +1268,8 @@ typedef struct {
     char      row_name[160];    // the row's display name (localized)
 } SekhemaContentFkAbi;
 
-// One content entry: which (layer, room) it decorates + its FK pairs. The
-// target bytes are delivered as read — bounds-check against the graph before
-// joining (entries can reference hidden/out-of-range rooms).
+// One content entry: which (layer, room) it decorates + its FK pairs. The target is delivered as read
+// and may name a hidden or absent room: check it against the graph before joining.
 typedef struct {
     int32_t layer;
     int32_t room_index;
@@ -1321,37 +1282,29 @@ typedef int32_t (*PsdkSekhemaRoomVisitorFn)(const SekhemaRoomAbi*, void*);
 typedef int32_t (*PsdkSekhemaContentVisitorFn)(const SekhemaContentAbi*, void*);
 
 typedef struct {
-    // --- APPEND ONLY: add new functions at the END, never reorder. Valid only
-    //     while `HostAbi::sekhema` stays the LAST HostAbi member; after that the
-    //     struct is frozen — extend via new HostAbi tail functions instead. ---
-    // Host-resolved trial panel (the trial panel under GameUI, gated on a
-    // non-null floor-object pointer). 0 = absent / controller mode / not in game.
+    // FROZEN, like every service struct embedded in HostAbi.
+    // The trial panel the host finds while a floor is loaded; 0 = none / controller UI / not in game.
     uintptr_t (*get_panel)(void);
-    // Cheap probe (~6 reads): does ui_addr resolve a FloorData whose layer
-    // vector counts in [1, 64]? Returns the layer count, 0 = not a trial floor.
-    // Intended as the per-node pre-filter for plugin-side panel BFS.
+    // Cheap probe (a few reads) for a plugin's own search of the UI tree: the layer count when
+    // ui_addr carries a trial floor, else 0.
     int32_t (*probe_floor)(uintptr_t ui_addr);
-    // Floor header (see SekhemaFloorAbi). Returns 1 + fills *out when a
-    // FloorData resolves from panel_addr (with the panel-parent fallback),
-    // else 0 with *out zeroed.
+    // Floor header (SekhemaFloorAbi). Returns 1 when a floor resolves from panel_addr or its UI
+    // parent, else 0 with *out zeroed.
     int32_t (*get_floor)(uintptr_t panel_addr, SekhemaFloorAbi* out);
     // Visit every room of the static floor graph in (layer, index) order.
     void (*enumerate_rooms)(uintptr_t panel_addr, PsdkSekhemaRoomVisitorFn cb, void* ud);
     // Visit every content entry (FK rows resolved to id/name strings).
     void (*enumerate_content)(uintptr_t panel_addr, PsdkSekhemaContentVisitorFn cb, void* ud);
-    // StateMachine used/collected/closed flag (first byte past the component
-    // header; crystals/levers/portals/chest-likes). Returns 1 + writes *out_used
-    // (0 active / 1 used) when state_machine_addr != 0 and the host is attached.
+    // StateMachine used/collected/closed flag (crystals, levers, portals, chest-likes). Returns 1 +
+    // writes *out_used (0 active / 1 used); 0 when it cannot be read.
     int32_t (*get_room_used_flag)(uintptr_t state_machine_addr, int32_t* out_used);
-    // One shared-state VALUE from a StateMachine's values vector (8 bytes per
-    // define_shared_state entry, define order — door open/activate states).
-    // Returns 1 + writes *out_value; 0 when the vector is empty/oversized (>64)
-    // or index is out of range.
+    // One shared-state VALUE of a StateMachine, by its place among the define_shared_state entries
+    // (door open/activate states). Returns 1 + writes *out_value; 0 when index is out of range or the
+    // component holds no or more than 64 values.
     int32_t (*get_state_machine_value)(uintptr_t state_machine_addr, int32_t index,
                                        uint64_t* out_value);
-    // A UI element's StringId StdWString as UTF-8 — the field trial-HUD leaves
-    // render their numbers into (NOT the get_text field). Returns the length
-    // written (excl. NUL), or 0 when empty/unreadable.
+    // UiServiceAbi::get_text under another buffer rule: the same localized text, cut to out_size.
+    // Returns the length written (excl. NUL), 0 when empty or unreadable.
     int32_t (*get_ui_string_id)(uintptr_t ui_addr, char* out, int32_t out_size);
 } SekhemaServiceAbi;
 
@@ -1372,7 +1325,7 @@ typedef struct InfoWindowDescAbi {
     float       default_y;
     float       default_w;         // resizable windows: default size; 0 = ImGui's
     float       default_h;
-    float       legacy_x;          // the plugin's own saved in-game position from before:
+    float       legacy_x;          // a position the plugin saved itself before it used this call:
     float       legacy_y;          //   seeds the host's store once; both exactly -1 = none
     int32_t     legacy_collapsed;  // -1 none, 0 / 1
 } InfoWindowDescAbi;
@@ -1398,11 +1351,9 @@ typedef struct GamepadStatusAbi {
     int32_t  requested;            // 1: this plugin holds a gamepad_request_output
 } GamepadStatusAbi;
 
-// One item's shop listing: its note, the price in it and the lock
-// state. Standalone struct owned by the plugin: the host fills only what size_bytes
-// covers (at least through flags), writes the number of bytes it filled back into
-// size_bytes, and leaves bytes it does not know untouched; fields are only ever
-// appended.
+// One item's shop listing: its note, the price in it and the lock state. Standalone struct owned by the
+// plugin: the host fills only what size_bytes covers (at least through flags), writes the number of
+// bytes it filled back into size_bytes and leaves the rest untouched; fields are only ever appended.
 typedef struct ItemListingAbi {
     uint32_t size_bytes;           // sizeof(ItemListingAbi) as the plugin was built
     uint32_t flags;                // PSDK_LISTING_*
@@ -1415,9 +1366,8 @@ typedef struct ItemListingAbi {
                                    //   "divine"; "" without HAS_PRICE
 } ItemListingAbi;                  // 64 bytes
 
-// The root table handed to every plugin. version must equal PLUGIN_SDK_VERSION;
-// trust a field only when size_bytes covers it. Everything below d3d_device is
-// an APPEND-ONLY tail — add new host functions here, never in the middle.
+// The root table handed to every plugin. version must equal PLUGIN_SDK_VERSION. Everything below
+// d3d_device is an APPEND-ONLY tail: add new host functions at its end, never in the middle.
 typedef struct HostAbi {
     uint32_t              version;
     uint32_t              size_bytes;
@@ -1434,8 +1384,8 @@ typedef struct HostAbi {
     void*                 imgui_context;   // ImGuiContext* — set before drawing
     void*                 d3d_device;      // ID3D11Device* — for texture upload
 
-    // --- append-only tail ---
-    // Resolve a WorldItem container into its inner item entity (both buffers).
+    // Resolve a WorldItem container into its inner item entity (fills both buffers); 0 when it cannot,
+    // also for an address that is an item itself.
     int32_t (*get_world_item_inner)(uintptr_t container_addr,
                                     EntityInfoAbi* out_e,
                                     ComponentAddressesAbi* out_c);
@@ -1443,300 +1393,210 @@ typedef struct HostAbi {
     OverlayServiceAbi overlay;
     FlasksServiceAbi flasks;
 
-    // Movement route by ENTITY address (host resolves the Pathfinding comp).
+    // Movement route by ENTITY address.
     int32_t (*read_pathfinding)(uintptr_t entity_addr, PathfindingAbi* out);
 
     // Current action (flags + target cell) from an Actor component address.
     int32_t (*read_actor_action)(uintptr_t actor_addr, ActorActionAbi* out);
 
-    // Enumerate a monster's rolled mods from its ObjectMagicProperties
-    // component address (ComponentAddressesAbi::omp). Detects monster modifiers
-    // at spawn, before any related buff. Append-only tail (2026-06-07).
+    // Enumerate a monster's mods from its ObjectMagicProperties component (ComponentAddressesAbi::omp).
     void (*enumerate_monster_mods)(uintptr_t omp_addr,
                                    PsdkMonsterModVisitorFn cb, void* ud);
 
-    // Batch-project N UI elements to screen rects in one ABI hop (shared-
-    // ancestor memo). MUST live on the HostAbi tail, NOT inside UiServiceAbi:
-    // services are embedded by value, so growing a mid-struct service shifts
-    // every field after it and breaks already-compiled plugins. Append-only
-    // tail (moved off UiServiceAbi 2026-06-16 to restore that ABI compat).
+    // compute_screen_rect for `count` elements in one call, cheaper than one by one: the position of a
+    // shared ancestor is worked out once.
     int32_t (*compute_screen_rects)(const uintptr_t* addrs, int32_t count,
                                     PsdkScreenRectAbi* out);
 
-    // Enumerate buffs AGGREGATED by name: duplicate-named status effects
-    // (e.g. each Chayula breach charge is its own StatusEffect instance)
-    // collapse into ONE entry whose `charges` = the first instance's raw
-    // charges + 1 per additional instance — matching the in-game charge-stack
-    // icon and the host Debug "Chg" column (mirrors GameData::Buffs::
-    // StatusEffects()). The plain ComponentsService enumerate_buffs returns the
-    // raw per-instance list, so single-instance buffs (power/frenzy charges that
-    // already carry their count) read identically either way; only multi-
-    // instance stacks differ. Append-only tail (2026-06-16).
+    // enumerate_buffs AGGREGATED by name: effects with the same name (each Chayula breach charge is
+    // an instance of its own) collapse into ONE entry whose `charges` is the first instance's plus 1
+    // per further instance, the count of the in-game icon. A buff with one instance reads the same
+    // either way.
     void (*enumerate_buffs_aggregated)(uintptr_t buffs_addr,
                                        PsdkBuffVisitorFn cb, void* ud);
 
-    // Item prices from the host PriceService. Append-only tail (2026-06-17).
+    // Item prices.
     PricesServiceAbi prices;
 
-    // Runeshape devices (Expedition2Encounter) with per-entity rewards.
-    // Append-only tail (2026-06-17).
+    // Runeshape devices (Expedition2Encounter) with per-device rewards.
     RuneshapeServiceAbi runeshape;
 
-    // Resolve an item name to its host-cached icon PNG path (absolute UTF-8) in a
-    // PLUGIN-OWNED buffer. Returns 1 + writes a NUL-terminated path when an icon is
-    // cached, else 0. Append-only tail (2026-06-18). NEVER add this to PriceResultAbi
-    // (that struct is filled into a plugin buffer — growing it overruns old plugins).
+    // The host-cached icon file of a priced item name (absolute UTF-8 path). Returns 1 + writes the
+    // path; 0 when no icon is cached or the path does not fit (older hosts answer 1 with it cut):
+    // MAX_PATH * 3 + 1 bytes hold any path. Not a PriceResultAbi field: that struct is filled into
+    // plugin buffers.
     int32_t (*lookup_price_icon)(const char* name, char* out_path, int32_t out_path_size);
 
-    // Character gold counter — the amount shown on the in-game inventory gold
-    // display. Returns the current gold, or 0 when not in game / unavailable.
-    // Sourced from the host's ServerData snapshot. Append-only tail (2026-06-24).
+    // Character gold (the inventory's gold display), 0 when not in game / unavailable.
     int32_t (*get_gold)(void);
 
-    // Format a stat key + value(s) into in-game-style text using the host's .csd
-    // stat-description set (the same formatting the Debug panel uses). Writes a
-    // NUL-terminated UTF-8 string into `out` (truncated to out_size); returns the
-    // length written (excl. NUL), or 0 if unavailable. Append-only tail
-    // (2026-06-24, after get_gold).
+    // A stat key + value(s) as in-game-style English text, from the host's .csd stat descriptions.
+    // Writes NUL-terminated UTF-8 into `out`, cut on a character boundary to out_size; returns the
+    // length written (excl. NUL), 0 when unavailable (also while the .csd set is loading).
     int32_t (*format_stat_description)(const char* stat_key, float v0, float v1,
                                        char* out, int32_t out_size);
 
-    // Read an inventory item's base defensive values into out4 = {armour,
-    // evasion, energy_shield, ward}. Returns 1 if the item has an Armour
-    // component (out4 always written, zeroed when absent), else 0. Append-only
-    // tail (2026-06-24).
+    // An item's base defensive values into out4 = {armour, evasion, energy_shield, ward}. Returns 1
+    // when the item has an Armour component, else 0: use out4 only with 1.
     int32_t (*read_item_base_stats)(uintptr_t entity_addr, int32_t* out4);
 
-    // Read an item's aggregated stats (StatsFromMods) as flat {id,value} pairs
-    // into out_pairs (capacity 2*max_pairs ints). Returns the TOTAL pair count
-    // (may exceed max_pairs; only max_pairs are written). Append-only tail
-    // (2026-06-24).
+    // An item's aggregated stats as flat {id, value} pairs into out_pairs (capacity 2 * max_pairs
+    // ints). Returns the TOTAL pair count, which may exceed max_pairs (only that many are written). An
+    // item holds some dozens; for an address that is no item any more an older host may count
+    // millions: take more than 1024 for no list.
     int32_t (*read_item_aggregated_stats)(uintptr_t entity_addr, int32_t* out_pairs,
                                           int32_t max_pairs);
 
-    // Read a ground effect from an ENTITY address: the host resolves the
-    // "GroundEffect" component (not in ComponentAddressesAbi, so it takes the
-    // entity address like read_pathfinding) and its groundeffects.datc64 row,
-    // exposing the type Id / radius / visuals so a plugin can distinguish the
-    // many same-pathed VisibleServerGroundEffect entities. Append-only tail
-    // (2026-06-25).
+    // Read a ground effect from an ENTITY address (its component is not in ComponentAddressesAbi).
     int32_t (*read_ground_effect)(uintptr_t entity_addr, GroundEffectAbi* out);
 
-    // Whether the host Radar -> RuneShape "Show weights on map" toggle is ON.
-    // Overlay plugins gate their rune-weight chips on it so weight display
-    // follows the one host-side switch. Returns 0/1. Append-only tail
-    // (2026-07-03).
+    // The host's Radar -> RuneShape "Show weights on map" switch (0/1): overlays that draw rune
+    // weights follow it.
     int32_t (*get_runeshape_weights_shown)(void);
 
-    // Raw WorldArea id of the current zone (e.g. "Sanctum_1",
-    // "Sanctum_2_Foyer_1"). Carries the Trial-of-the-Sekhemas FLOOR number even
-    // when room content is hidden on the map (relic "The Burden of Leadership"),
-    // where the localized display name and the numeric hash do not. Writes a
-    // NUL-terminated UTF-8 string into `out` (truncated to out_size); returns the
-    // length written (excl. NUL), or 0 if unavailable. Append-only tail
-    // (2026-07-06).
+    // Raw WorldArea id of the current zone ("Sanctum_1", "Sanctum_2_Foyer_1"). Unlike the localized
+    // name and the hash it carries the Trial-of-the-Sekhemas FLOOR number, also when room content is
+    // hidden on the map (relic "The Burden of Leadership"). Writes NUL-terminated UTF-8 cut to
+    // out_size; returns the length written (excl. NUL), 0 when unavailable.
     int32_t (*get_area_id)(char* out, int32_t out_size);
 
-    // Genesis-tree (Hiveblood) resource counter. Host walks the pattern-anchored
-    // chain (GameOffsets::Objects::Hiveblood). Returns 1 + writes *out on success,
-    // 0 when not in game / chain broken. Append-only tail (2026-07-07).
+    // Genesis-tree (Hiveblood) resource counter. Returns 1 + writes *out, 0 when unavailable.
     int32_t (*get_hiveblood)(int32_t* out);
 
-    // Live endgame-atlas panel data (nodes / adjacency / selection / line seed /
-    // weights / node names), read host-side via the GameLibrary atlas offsets.
-    // Embedded by-value: FROZEN since `sekhema` was appended after it —
-    // extensions must land as new HostAbi tail functions (the UiServiceAbi /
-    // compute_screen_rects lesson). Append-only tail (2026-07-07, after
-    // get_hiveblood).
     AtlasServiceAbi atlas;
 
-    // Trial of the Sekhemas floor-map data (room graph / choices / content FK
-    // rows) + StateMachine flag reads, read host-side via the GameLibrary
-    // SekhemaTrial offsets. Embedded by-value: FROZEN since
-    // enumerate_skill_stats was appended after it — extensions must land as
-    // new HostAbi tail functions. Append-only tail (2026-07-07, after atlas).
     SekhemaServiceAbi sekhema;
 
-    // Evaluated per-skill stat sets. skill_details_addr is the
-    // ActiveSkillAbi::skill_details_addr of a skill enumerated THIS frame
-    // (addresses go stale across frames/area changes; a stale address safely
-    // yields no visits). Emits sorted {stat_id, value} pairs grouped by
-    // set_index. Set 0 is the skill's CURRENT-CONTEXT stat set — present on
-    // every skill, persistent, and the source of the in-game skills-panel DPS
-    // line; subsequent sets are the per-part stat sets (summon/command skills
-    // keep their minion stats there). stat_id = Stats.dat row index + 1;
-    // values are raw int32, many x100 fixed-point (runtime ids on PoE2 1.0:
-    // 690 aps*100, 691 dps*100, 694 cps*100, 1964/1965 avg dmg*100, 693 base
-    // cast time ms, 2062 show-average-instead-of-dps flag; the ids move with
-    // the game's Stats table, match them by Stats.dat Id). The DPS family is computed for
-    // displayed contexts; alt contexts (infusion tabs, weapon swap) are
-    // transient — absence means "not evaluated", not zero. Works for ANY
-    // actor's skills, including minions. Append-only tail (2026-07-09).
+    // The stat sets the game evaluated for one skill of ANY actor, minions included.
+    // skill_details_addr is the ActiveSkillAbi::skill_details_addr of a skill enumerated THIS frame
+    // (the address goes stale across frames and areas; a stale one yields no visits). Set 0 is the
+    // skill's CURRENT-CONTEXT set, the source of the skills panel's DPS line; the following sets are
+    // the per-part ones (summon / command skills keep their minion stats there). Values are raw int32,
+    // many x100 fixed-point; stat_id moves with the game's Stats table, so match it by Stats.dat Id
+    // (on PoE2 1.0: 690 attacks/s x100, 691 DPS x100, 694 casts/s x100, 1964/1965 average damage x100,
+    // 693 base cast time ms, 2062 shows-average-instead-of-DPS flag). The DPS family exists only where
+    // the game computed it for display: absence means "not evaluated", not zero.
     void (*enumerate_skill_stats)(uintptr_t skill_details_addr,
                                   PsdkSkillStatVisitorFn cb, void* userdata);
 
-    // Area/map modifiers — the rendered area-info panel lines (map mods). Host
-    // reads the AreaInstance's two map-stat containers (final values in one ∩
-    // membership in the other) and renders each via the generated Stats.dat/.csd template
-    // table (GameLibrary MapModTemplates). Visitor delivers one display line per
-    // call, in panel order; `text` is valid only for the duration of the call.
-    // Empty outside a map. stat_row_index = the runtime stat key (Stats.dat row
-    // index + 1, see AreaModAbi); value is the raw final stat value. For the
-    // stat's Stats.dat Id string use enumerate_area_mods_ex. Append-only tail
-    // (2026-07-18, after enumerate_skill_stats).
+    // Area/map modifiers: the lines of the in-game area panel, in panel order, rendered from the
+    // host's map-mod table (Game Data group "mapmods", published after a patch). One line per call.
+    // Empty outside a map, and while no table is loaded. stat_row_index and value as in AreaModAbi.
     void (*enumerate_area_mods)(PsdkAreaModVisitorFn cb, void* userdata);
 
-    // Price database revision. Changes on snapshot publication, selection and
-    // custom-price edits even when currency rates are identical. Zero means
-    // unavailable; older hosts omit this optional tail. Append-only (2026-09-12).
+    // From here on every member is OPTIONAL: PluginSDK_AttachHost accepts a host whose table ends right
+    // before this one, so check size_bytes before reading any pointer below.
+
+    // Price database revision. Moves on every publication, source change and custom-price edit, even
+    // when the currency rates stay the same. 0 = unavailable.
     uint64_t (*get_prices_revision)(void);
 
-    // One coherent inventory reading, including a genuinely empty inventory.
-    // Metadata, item visitors, scan_stamp and area_counter come from one retained host
-    // publication. Returns 1 only for an actual item scan in that publication's
-    // area; 0 for absent/unread/stale/incomplete data. scan_stamp is an opaque
-    // per-inventory scan token: equality means the same scan, not a fresh read.
-    // All out pointers and cb are required. Strings are valid during each
-    // synchronous callback only. Returning 0 from cb cancels the result.
-    // InventoryAbi and InventoryServiceAbi stay frozen. Append-only (2026-09-13).
+    // One coherent inventory reading, a genuinely empty inventory included. Metadata, items, scan_stamp
+    // and area_counter come from one host publication. Returns 1 only for an actual item scan of the
+    // current area; 0 for absent/unread/stale/incomplete data. scan_stamp is an opaque per-inventory
+    // token: the same value means the same scan, not a fresh read. All out pointers and cb are
+    // required. Returning 0 from cb cancels the result.
     int32_t (*read_inventory_snapshot)(int32_t inventory_id, InventoryAbi* out,
                                       uint64_t* scan_stamp, uint64_t* area_counter,
                                       PsdkInventoryItemVisitorFn cb, void* userdata);
 
-    // format_stat_description in a named GAME language: the item-context text from
-    // the `lang "<language>"` blocks of the host's stat_descriptions.csd, i.e. the
-    // words the game client shows in that language. `language` is a .csd language
-    // name - "English", "French", "German", "Portuguese", "Russian", "Thai",
-    // "Traditional Chinese", "Simplified Chinese", "Spanish", "Korean",
-    // "Japanese" (any ASCII case) - or a short code ("ko", "ru", "zh-CN", "zh-TW",
-    // "pt-BR", ...); NULL or "" means English: format_stat_description's text,
-    // except that loading answers -1 here where that function answers 0.
-    // Same buffer contract: NUL-terminated UTF-8 in `out`, cut on a character
-    // boundary to out_size; returns the length written (excl. NUL). Returns -1
-    // (out = "") while the text is still loading - the host's .csd set, or that
-    // language, which the first request after the set is ready parses in the
-    // background (well under a second): ask again on a later frame and do not
-    // cache the miss. Returns 0 for no text: an unknown language or stat, or a
-    // .csd set that failed to load. A stat without a translation keeps its English
-    // text, and a host that cannot build the language's table at all (no readable
-    // stat_descriptions.csd) answers every stat in English. Optional append-only
-    // tail (desktop 347): size-check before use.
+    // format_stat_description in a named GAME language: the words the game client shows in that
+    // language (the `lang "<language>"` blocks of the host's stat_descriptions.csd). Desktop 347+.
+    // `language` is a .csd language name - "English", "French", "German", "Portuguese", "Russian",
+    // "Thai", "Traditional Chinese", "Simplified Chinese", "Spanish", "Korean", "Japanese" (any ASCII
+    // case) - or a short code ("ko", "ru", "zh-CN", "zh-TW", "pt-BR", ...); NULL or "" means English.
+    // Same buffer contract. Returns -1 (out = "") while the text is still loading - the .csd set, or
+    // that language, which its first request parses in the background (well under a second): ask again
+    // on a later frame and do not cache the miss. Returns 0 for no text: an unknown language or stat,
+    // or a .csd set that failed to load. A stat without a translation keeps its English text, and a
+    // host that cannot build the language's table at all answers every stat in English.
     int32_t (*format_stat_description_lang)(const char* stat_key, float v0, float v1,
                                             const char* language,
                                             char* out, int32_t out_size);
 
-    // Generated rooms of the current area (AreaGraph, read on every area by the
-    // host): one AreaRoomAbi per named room, in graph/room order, from one
-    // retained host publication. Returns 1 when the list is ready - every room
-    // was visited, or cb returned 0 to stop - and 0 when it is not (not in game,
-    // loading, still being read after an area change, or unreadable on this
-    // area); a ready list may be empty. cb may be NULL to ask readiness and the
-    // revision alone. *revision (may be NULL) is always written: nonzero names
-    // one published list and is never reused for another list while the host
-    // runs, 0 whenever the call returns 0; a plugin can keep its copy until the
-    // value changes. A faulting cb ends the walk and the call returns 0.
-    // Unnamed rooms are not listed. Optional append-only tail (after
-    // format_stat_description_lang): size-check before use.
+    // Generated rooms of the current area: one AreaRoomAbi per named room, in graph/room order, from
+    // one host publication. Returns 1 when the list is ready - every room was visited, or cb returned
+    // 0 to stop - and 0 when it is not (not in game, loading, still being read after an area change,
+    // or unreadable on this area); a ready list may be empty. cb may be NULL to ask readiness and the
+    // revision alone. *revision (may be NULL) is always written: nonzero names one published list and
+    // is never reused for another while the host runs, 0 whenever the call returns 0, so a plugin can
+    // keep its copy until the value changes. A faulting cb ends the walk and the call returns 0.
     int32_t (*enumerate_area_rooms)(PsdkAreaRoomVisitorFn cb, void* userdata,
                                     uint64_t* revision);
 
-    // enumerate_area_mods with each line's Stats.dat Id string (AreaModAbi):
-    // the same lines in the same order from the same host data. The Id comes
-    // from the host's generated map-mod table, the same row that rendered the
-    // line, so it is as current as the text. Empty outside a map. Optional
-    // append-only tail (after enumerate_area_rooms): size-check before use.
+    // enumerate_area_mods with each line's Stats.dat Id string (AreaModAbi): the same lines in the
+    // same order, the Id from the table row that rendered the line.
     void (*enumerate_area_mods_ex)(PsdkAreaModExVisitorFn cb, void* userdata);
 
-    // Locale-independent control name of a UI element (the engine's internal
-    // name, e.g. "death_screen", "respawn_button", "NPCBuyWindow"), as UTF-8.
-    // Unlike get_string_id / get_text (the LOCALIZED display text) it reads the
-    // same in every client language; a button usually has a control name and no
-    // text, its child label the text and no control name. Returns the full
-    // length in bytes (excluding the NUL), 0 when unreadable or empty; when buf
-    // and buf_size are non-zero writes at most buf_size - 1 bytes (cut on a
-    // UTF-8 character boundary) plus a NUL. Optional append-only tail (after
-    // enumerate_area_mods_ex): size-check before use.
+    // Locale-independent control name of a UI element (the engine's internal name, e.g.
+    // "death_screen", "respawn_button", "NPCBuyWindow"), as UTF-8 (desktop 365+). Unlike get_text (the
+    // LOCALIZED display text) it reads the same in every client language; a button usually has a
+    // control name and no text, its child label the text and no control name. Another string rule than
+    // the older getters: returns the full length in bytes WITHOUT the NUL, 0 when unreadable or empty,
+    // and writes at most buf_size - 1 bytes (cut on a UTF-8 character boundary) plus a NUL.
     size_t (*ui_get_control_name)(uintptr_t element, char* buf, size_t buf_size);
 
-    // Breadth-first search below `root` (0 = the in-game UI root, what
-    // UiService::get_game_ui_root returns), root included at depth 0, for the
-    // elements whose match_kind (PSDK_UI_MATCH_*) holds against `text` (UTF-8,
-    // non-empty): 0 control name == text, 1 control name starts with text,
-    // 2 localized StringId == text. visible_only != 0: the element AND every
-    // ancestor up to and including root must be visible (invisible subtrees
-    // are skipped whole). Bounded by max_depth (clamped to 32) and a node
-    // budget of 4000 elements. Writes up to out_cap addresses into out in BFS
-    // order (shallowest first) and returns how many matched within the budget,
-    // which may exceed out_cap; -1 on bad arguments (text NULL or empty, an
-    // unknown match_kind, max_depth < 0, out_cap < 0, out NULL with out_cap > 0).
-    // out may be NULL with out_cap 0 to count. Optional append-only tail (after
-    // ui_get_control_name): size-check before use.
+    // Breadth-first search below `root` (0 = get_game_ui_root), root included at depth 0, for the
+    // elements whose PSDK_UI_MATCH_* match_kind holds against `text` (UTF-8, non-empty). Desktop 365+.
+    // visible_only != 0: the element AND every ancestor up to and including root must be visible.
+    // Bounded by max_depth (clamped to 32) and a budget of 4000 elements. Writes up to out_cap
+    // addresses into out, shallowest first, and returns how many matched within the budget, which may
+    // exceed out_cap; -1 on bad arguments (text NULL or empty, an unknown match_kind, max_depth < 0,
+    // out_cap < 0, out NULL with out_cap > 0). out may be NULL with out_cap 0 to count.
     int32_t (*ui_find_elements)(uintptr_t root, const char* text, int32_t match_kind,
                                 int32_t max_depth, int32_t visible_only,
                                 uintptr_t* out, int32_t out_cap);
 
-    // Wider entity scan for THIS plugin (plugin_token as in OverlayServiceAbi;
-    // per plugin, OR-aggregated over plugins, cleared when the plugin is
-    // disabled or unloaded). flags = PSDK_SCAN_* bits, unknown bits ignored,
-    // 0 drops the request.
-    //   PSDK_SCAN_INCLUDE_SLEEPING: the host's entity reader also reads the
-    //     sleeping-entity map (published with is_sleeping = 1) and the awake
-    //     map's decoration ids (>= 0x40000000); costs a fuller entity walk while
-    //     any plugin holds it. Entities in the Useless state stay governed by
+    // Wider entity scan for THIS plugin (plugin_token as in OverlayServiceAbi), dropped when the plugin
+    // is disabled or unloaded. Desktop 365+. flags = PSDK_SCAN_* bits, unknown bits ignored, 0 drops
+    // the request; the host scans what any plugin asks for.
+    //   PSDK_SCAN_INCLUDE_SLEEPING: the entity list also carries the game's sleeping-entity map
+    //     (is_sleeping = 1) and the awake map's decoration ids (>= 0x40000000). Costs a fuller entity
+    //     walk while any plugin holds it. Entities in the Useless state still need
     //     OverlayServiceAbi::set_include_sleeping_entities.
-    //   PSDK_SCAN_STASH_OBJECTS: the reader keeps the stash-object list for
-    //     enumerate_stash_objects (implies PSDK_SCAN_INCLUDE_SLEEPING).
-    // Optional append-only tail (after ui_find_elements): size-check before use.
+    //   PSDK_SCAN_STASH_OBJECTS: the host keeps the stash-object list for enumerate_stash_objects
+    //     (implies PSDK_SCAN_INCLUDE_SLEEPING).
     void (*set_entity_scan_flags)(void* plugin_token, uint32_t flags);
 
-    // The current area's stash objects (StashObjectAbi), rank 2 objects first,
-    // from one host publication. Returns the number visited (cb may be NULL to
-    // count only); -1 while no plugin requests PSDK_SCAN_STASH_OBJECTS or the
-    // list is not built yet (the first host tick after the request, not in
-    // game, loading). Objects without a known position are left out. A
-    // faulting cb ends the walk; the visits before it are counted. Optional
-    // append-only tail (after set_entity_scan_flags): size-check before use.
+    // The current area's stash objects (StashObjectAbi), rank 2 objects first, from one host
+    // publication. Desktop 365+. Returns the number visited (cb may be NULL to count only); -1 while no
+    // plugin requests PSDK_SCAN_STASH_OBJECTS or the list is not built yet (the first host tick after
+    // the request, not in game, loading). Objects without a known position are left out. A faulting cb
+    // ends the walk; the visits before it are counted.
     int32_t (*enumerate_stash_objects)(PsdkStashObjectVisitorFn cb, void* userdata);
 
-    // Tabs of the OPEN stash panel of `domain` (PSDK_STASH_DOMAIN_*), in tab-list
-    // order. Returns the number visited (cb may be NULL to count only); -1 when
-    // that panel is not open (or not in game); -2 when this host does not
-    // support the domain. A tab whose list entry is hidden (a collapsed tab
-    // list) takes the rect of its visible button-strip twin when there is one;
-    // tabs nobody can see report on_screen 0. list_toggle (may be NULL) is
-    // always written: the control that opens a collapsed tab list, on_screen 1
-    // only when the host can name it (index -1, is_active -1, name ""). A
-    // faulting cb ends the walk; the visits before it are counted. Optional
-    // append-only tail (after enumerate_stash_objects): size-check before use.
+    // Tabs of the OPEN stash panel of `domain` (PSDK_STASH_DOMAIN_*), in tab-list order. Desktop 365+.
+    // Returns the number visited (cb may be NULL to count only); -1 when that panel is not open (or not
+    // in game); -2 for an unknown domain. A tab whose list entry is hidden (a collapsed tab list) takes
+    // the rect of its visible button-strip twin when there is one; tabs nobody can see report on_screen
+    // 0. list_toggle (may be NULL) is always written: the control that opens a collapsed tab list,
+    // on_screen 1 only when the host can name it (index -1, is_active -1, name ""). A faulting cb ends
+    // the walk; the visits before it are counted.
     int32_t (*enumerate_stash_tabs)(int32_t domain, PsdkStashTabVisitorFn cb, void* userdata,
                                     StashTabAbi* list_toggle);
 
-    // 1 while host automation drives the game's input, else 0: the crafting
-    // automation (it also suppresses plugin inventory scans meanwhile), memory-mode
-    // trade and Manual Buy, the auto-stash trip / dump / refill, trade recovery and
-    // the lobby auto-login. A plugin that drives input should hold still while it is 1.
-    // Optional append-only tail (after enumerate_stash_tabs): size-check before use.
+    // 1 while host automation drives the game's input, else 0 (desktop 365+): the crafting automation
+    // (it also suppresses plugin inventory scans meanwhile), memory-mode trade and Manual Buy, the
+    // auto-stash trip / dump / refill, trade recovery and the lobby auto-login. A plugin that drives
+    // input should hold still while it is 1.
     int32_t (*get_host_automation_active)(void);
 
-    // An informational window (InfoWindowDescAbi), from DrawUI only, render thread.
-    // Returns 1 when a window began: draw its contents when out->visible, then call
-    // info_window_end with the same token (also when not visible). Returns 0 when
-    // nothing began (*io_open == 0, an invalid desc, outside DrawUI, or the window is
-    // out of game and that layer is not up this frame): draw nothing, no end. While a
-    // window is begun the plugin is bound to the context it draws in (out of game:
-    // another ImGui context, through PluginSDK_BindImGui), so draw with plain ImGui
-    // calls and never keep that context; info_window_end binds the plugin back. Push
-    // window-level style before begin and pop it after end, never in between.
-    // io_open may be NULL (no Close item); the host writes 0 to it at end when the
-    // user closed the window. out may be NULL. Optional append-only tail (after
-    // get_host_automation_active): size-check before use.
+    // An informational window (InfoWindowDescAbi), from DrawUI only, render thread. Desktop 366+.
+    // Returns 1 when a window began: draw its contents when out->visible, then call info_window_end
+    // with the same token (also when not visible). Returns 0 when nothing began (*io_open == 0, an
+    // invalid desc, outside DrawUI, or the window is out of game and that layer is not up this frame):
+    // draw nothing, no end. While a window is begun the plugin is bound to the context it draws in (out
+    // of game: another ImGui context, through PluginSDK_BindImGui), so draw with plain ImGui calls and
+    // never keep that context; info_window_end binds the plugin back. Push window-level style before
+    // begin and pop it after end, never in between. io_open may be NULL (no Close item); the host writes
+    // 0 to it at end when the user closed the window. out may be NULL.
     int32_t (*info_window_begin)(void* plugin_token, const InfoWindowDescAbi* desc, uint8_t* io_open,
                                  InfoWindowFrameAbi* out);
     void (*info_window_end)(void* plugin_token);
 
     // Controller output for THIS plugin (plugin_token as in OverlayServiceAbi),
     // desktop 366+. The host presses buttons on the controller the GAME has selected
-    // (XInput), added to what the player presses on it, as AutoPot and Hotkeys do;
+    // (XInput, or the game's own native pad since 374), added to what the player presses on it, as AutoPot and Hotkeys do;
     // no virtual controller is installed. A press reaches the game only while the
     // game is in controller mode and its own window is in front, and never while host
     // automation drives the game's input (a press held when it begins ends then). A
@@ -1768,15 +1628,12 @@ typedef struct HostAbi {
     void (*gamepad_cancel)(void* plugin_token);
     // gamepad_get_status: fills out (GamepadStatusAbi, up to its size_bytes; set
     // out->size_bytes first). Returns 1, or 0 when out is NULL or too small.
-    // Optional append-only tail (after info_window_end): size-check before use.
     int32_t (*gamepad_get_status)(void* plugin_token, GamepadStatusAbi* out);
 
-    // Optional append-only tail (after gamepad_get_status, desktop 371): size-check before use.
-    // Languages, the host's plugin-kit texts, game-data revisions, prices by item identity
-    // and game UI strings. Strings are UTF-8. Every out buffer that is not NULL and has room
-    // for one byte comes back NUL-terminated, and a text that does not fit is cut on a
-    // character boundary (never inside a UTF-8 character); where a call answers 0 for a
-    // buffer that is too small, never use what the buffer holds. Any thread.
+    // Languages, the host's plugin-kit texts, game-data revisions, prices by item identity and game UI
+    // strings (desktop 371+, down to get_game_string). Any thread. Strings are UTF-8. Every out buffer
+    // that has room for one byte comes back NUL-terminated, a text that does not fit cut on a character
+    // boundary; where a call answers 0 for a buffer that is too small, never use what the buffer holds.
     //
     // get_ui_language: the program's UI language, a program code ("en", "pt_BR", "ru", "th",
     // "de", "fr", "es", "ja", "ko", "zh_TW"), into code, and into *revision (may be NULL) a
@@ -1816,11 +1673,10 @@ typedef struct HostAbi {
     int32_t (*get_game_string)(const char* client_string_id, const char* game_code, char* out,
                                int32_t out_size);
 
-    // Optional append-only tail (after get_game_string, desktop 395): size-check before use.
-    // One item's shop listing and the skills an item grants, read from the game on each call
-    // (nothing is cached). item_entity is an item entity address: an inventory item's address
-    // from a scan of the last second (the game replaces a listed item's entity whenever its
-    // listing changes, so never keep one), or a WorldItem on the ground. Any thread.
+    // One item's shop listing and the skills an item grants (desktop 395+), read from the game on each
+    // call. item_entity is an item entity address: an inventory item's address from a scan of the last
+    // second (the game replaces a listed item's entity whenever its listing changes, so never keep
+    // one), or a WorldItem on the ground. Any thread.
     //
     // read_item_listing: the item's listing into out (ItemListingAbi; set out->size_bytes
     // first: the host fills at most that many bytes, writes the number it filled back into
@@ -1839,37 +1695,35 @@ typedef struct HostAbi {
     int32_t (*enumerate_item_granted_skills)(uintptr_t item_entity, PsdkGrantedSkillVisitorFn cb,
                                              void* userdata);
 
-    // Optional append-only tail (after enumerate_item_granted_skills, desktop 396): size-check
-    // before use. The offers of the Well of Souls window, read from the game on each call
-    // (nothing is cached). Any thread.
-    //
-    // enumerate_unveil_options: the offers the window shows after Reveal (UnveilOptionAbi; read
-    // a field only when size_bytes holds it), in the game's option order. Returns the number
-    // visited (cb may be NULL to count; cb returns 0 to stop); 0 when no offers are on screen (the
-    // window closed, or not revealed yet); -1 unreadable (a value the host does not trust); -2 as
-    // read_item_listing. A faulting cb ends the walk; the visits before it are counted.
+    // The offers the Well of Souls window shows after Reveal (UnveilOptionAbi; read a field only when
+    // size_bytes holds it), in the game's option order (desktop 396+), read from the game on each call.
+    // Any thread. Returns the number visited (cb may be NULL to count; cb returns 0 to stop); 0 when no
+    // offers are on screen (the window closed, or not revealed yet); -1 unreadable (a value the host
+    // does not trust); -2 as read_item_listing. A faulting cb ends the walk; the visits before it are
+    // counted.
     int32_t (*enumerate_unveil_options)(PsdkUnveilOptionVisitorFn cb, void* userdata);
 } HostAbi;
 
-/* ===========================================================================
- * Plugin info export (required since 2026-10-22; not part of HostAbi)
- * ===========================================================================
- *
- * Every plugin DLL exports
+#ifdef __cplusplus
+// enumerate_skill_stats has the same offset in every published plugin, and every service struct
+// embedded by value stands before it: a function added inside one of them would move it.
+static_assert(offsetof(HostAbi, enumerate_skill_stats) == 1072,
+              "a service struct embedded in HostAbi is frozen: add new functions at the end of HostAbi");
+#endif
+
+/* Plugin info export: every plugin DLL exports
  *
  *     const PluginInfoAbi* PluginSDK_GetInfo(void);
  *
- * C++ plugins never write it by hand: POEFIXER_PLUGIN_INFO(...) in PluginSDK.h
- * emits it. The host calls it BEFORE CreatePlugin and refuses to load a DLL
- * that does not export it (a plugin built for an older POE2Fixer), whose block
- * is malformed, whose sdk_version differs from PLUGIN_SDK_VERSION, whose
- * imgui_version_num differs from the host's IMGUI_VERSION_NUM (plugins compile
- * their own copy of ImGui and draw into the host's context: a different
+ * C++ plugins never write it by hand: POEFIXER_PLUGIN_INFO(...) in PluginSDK.h emits it. The host
+ * calls it BEFORE CreatePlugin and refuses to load a DLL that does not export it, whose block is
+ * malformed, whose sdk_version differs from PLUGIN_SDK_VERSION, whose imgui_version_num differs from
+ * the host's (plugins compile their own copy of ImGui and draw into the host's context: another
  * version corrupts it), or whose version / id string is invalid.
  *
- * The block and its strings are static data of the plugin and must stay valid
- * while the DLL is loaded. Append-only: a later PLUGIN_INFO_ABI_VERSION adds
- * fields at the END, and the host reads a field only when size_bytes covers it.
+ * The block and its strings are static data of the plugin and must stay valid while the DLL is loaded.
+ * Append-only: a later PLUGIN_INFO_ABI_VERSION adds fields at the END, and the host reads a field only
+ * when size_bytes covers it.
  */
 #define PLUGIN_INFO_ABI_VERSION 1
 

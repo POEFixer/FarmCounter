@@ -1,7 +1,6 @@
 #pragma once
-// A character-local XP measurement, independent of the farm-history session.
-// XP is cumulative across levels. Signed subtraction preserves death penalties;
-// the caller supplies the same running/paused state as FarmCounter's active timer.
+// XP per hour of one character. The game's XP is cumulative over the levels; the gain is signed, so a
+// death's penalty lowers it. `running` is the state of the session's timer.
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -17,8 +16,7 @@ public:
         m_gainedXp = 0;
         m_activeSeconds = 0;
         m_running = false;
-        // The last cached XP may predate the click. Anchor to the next fresh
-        // player read so old gains cannot enter the newly reset measurement.
+        // The XP last read can be older than the click: the next read is the baseline.
         m_needsBaseline = true;
     }
 
@@ -31,8 +29,8 @@ public:
 
     void Sample(std::string_view character, uint32_t xp, uint8_t level,
                 bool running, Clock::time_point now) {
-        // A failed memory read can be reported as zeroed fields. Do not turn it
-        // into a character switch or billions of XP lost. Level 1 can have 0 XP.
+        // A failed read can come as zeroes: neither another character nor billions of XP lost. Level 1 can
+        // have 0 XP.
         if (character.empty() || level == 0 || level > 100 || (level > 1 && xp == 0)) {
             Tick(running, now);
             return;

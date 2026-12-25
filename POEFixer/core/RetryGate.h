@@ -4,9 +4,8 @@
 
 namespace Core {
 
-// Small single-threaded gate for retrying a read that may become available
-// later. It prevents a failed probe from becoming a per-frame hot path while
-// retaining a bounded window for late publication.
+// Single-threaded gate for retrying a read that may become available later: a failed probe never becomes a
+// per-frame hot path, and the window bounds how long a late publication is waited for.
 class RetryGate {
 public:
     using Clock = std::chrono::steady_clock;
@@ -33,8 +32,8 @@ public:
         }
     }
 
-    // Move the schedule with a paused caller's clock. Consumers that pause
-    // their elapsed-time anchors must shift this gate by the same duration.
+    // Moves the schedule with a paused caller's clock: a consumer that pauses its elapsed-time anchors shifts
+    // this gate by the same duration.
     void Shift(Clock::duration delta) noexcept {
         m_deadline += delta;
         m_nextAttempt += delta;

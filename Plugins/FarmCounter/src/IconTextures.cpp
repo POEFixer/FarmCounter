@@ -49,10 +49,10 @@ IconTex IconTextures::LoadPngFile(ID3D11Device* device, const std::wstring& wide
 
 void IconTextures::LoadCurrencyIcons() {
     if (!m_device) return;
-    // Watchdog re-enable does not call OnDisable first. Replace each owning
-    // reference explicitly, preserving reloads when assets or the device change.
+    // An enable can come without a disable before it, so load() releases the texture it replaces.
     wchar_t exe[MAX_PATH] = {};
     if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return;
+    m_priceIcons = fs::path(exe).parent_path() / L"Resources" / L"images" / L"prices";
     fs::path base = fs::path(exe).parent_path() / L"Resources" / L"currency" / L"poe2";
     // The host names its icons by display name since desktop 356; an older host's code-named
     // file is the fallback (an updated install keeps both).
@@ -90,23 +90,20 @@ bool IconTextures::LoadRadarAtlas() {
     fs::path base = fs::path(exe).parent_path() / L"Resources" / L"radar";
     IconTex fresh = LoadPngFile(m_device, (base / L"icons.png").wstring());
     if (!fresh.valid || fresh.w <= 0 || fresh.h <= 0) {
-        // Absent or unreadable: keep drawing the atlas already held (the policy retries).
         if (fresh.srv) reinterpret_cast<ID3D11ShaderResourceView*>(fresh.srv)->Release();
         return false;
     }
-    // The replaced view may still be named by a draw list of this frame: retire it.
     if (m_atlas.srv) m_retired.push_back({ m_atlas.srv, FcAtlas::kRetireFrames });
     m_atlas = fresh;
 
-    // Grid cells of the per-rarity monster icons — the radar's icons.json
-    // positions, with the KillCount plugin's hardcoded values as fallback.
+    // Grid cells by the names in the radar's icons.json; these numbers serve when it does not tell.
     struct Slot { const char* name; int gx, gy; };
     Slot slots[5] = {
         { "Normal Monster", 0, 14 },
         { "Magic Monster",  6,  3 },
         { "Rare Monster",   4, 57 },
         { "Unique Monster", 6, 57 },
-        { "RogueExile",     0, 61 },   // dedicated Rogue Exile icon (radar IconRegistry)
+        { "RogueExile",     0, 61 },
     };
     std::ifstream f(base / L"icons.json");
     if (f.is_open()) {
@@ -127,7 +124,7 @@ bool IconTextures::LoadRadarAtlas() {
         }
     }
 
-    constexpr float kCell = 64.0f;   // radar atlas grid size
+    constexpr float kCell = 64.0f;
     const float cu = kCell / (float)m_atlas.w;
     const float cv = kCell / (float)m_atlas.h;
     auto makeIcon = [&](const Slot& s) -> AtlasIcon {
@@ -151,13 +148,16 @@ const AtlasIcon& IconTextures::Monster(int rarity) const {
 IconTex IconTextures::Item(const std::string& localPngPath) {
     if (localPngPath.empty()) return IconTex{};
     auto it = m_items.find(localPngPath);
-    if (it != m_items.end()) return it->second;       // cached (incl. cached failures)
-    if (!m_device) return IconTex{};                  // don't cache; retry once device ready
-    // UTF-8 -> wide for Unicode-safe path.
+    if (it != m_items.end()) return it->second;
+    if (!m_device) return IconTex{};                  // not cached: asked again once there is a device
     int wn = MultiByteToWideChar(CP_UTF8, 0, localPngPath.c_str(), -1, nullptr, 0);
     std::wstring wp; if (wn > 0) { wp.resize(wn - 1); MultiByteToWideChar(CP_UTF8, 0, localPngPath.c_str(), -1, wp.data(), wn); }
     IconTex tex = LoadPngFile(m_device, wp);
-    m_items[localPngPath] = tex;                      // cache even invalid to avoid re-reading missing files
+    if (!tex.valid && !m_priceIcons.empty()) {
+        const fs::path here = m_priceIcons / fs::path(wp).filename();
+        if (here != fs::path(wp)) tex = LoadPngFile(m_device, here.wstring());
+    }
+    m_items[localPngPath] = tex;                      // an invalid one too: a missing file is not read every frame
     return tex;
 }
 

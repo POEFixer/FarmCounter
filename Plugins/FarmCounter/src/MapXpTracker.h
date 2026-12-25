@@ -6,14 +6,13 @@
 class MapXpTracker {
 public:
     void Clear() { *this = MapXpTracker{}; }
-    // This identity belongs to XP, independently of inventory baselines or runs.
-    // Return true on an area boundary so the caller can take a fresh XP sample.
+    // Follows the map on its own, independently of the run and its backpack baseline. True on an area
+    // change: the caller samples the XP at once.
     bool ObserveArea(std::string_view hash, bool isMap, bool isPassThrough) {
         const bool changed = hash != m_areaHash;
         m_areaHash = hash;
         if (hash.empty()) { m_active = false; m_baselineReady = false; return changed; }
-        // Some subareas (Delirium_HungerBoss) match BOTH classifiers. Preserve
-        // the parent first, matching FarmTracker's pass-through precedence.
+        // An area can be both (ClassifyZone): pass-through wins, as in FarmTracker.
         if (isMap && !isPassThrough && hash != m_mapHash) {
             m_mapHash = hash;
             m_gainedXp = 0;

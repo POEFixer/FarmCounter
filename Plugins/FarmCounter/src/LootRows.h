@@ -9,7 +9,7 @@
 // The backpack items without a price as the last read priced them (by the item itself on POEFixer
 // 371+, custom prices included), sorted by name: the Settings tab's "Unpriced items in inventory".
 // Never asked again by the shown name: an item priced by what it is is not unpriced.
-inline std::vector<std::string> UnpricedNames(const std::unordered_map<std::string, InvSnapshot>& snap) {
+inline std::vector<std::string> UnpricedNames(const Backpack& snap) {
     std::vector<std::string> names;
     for (const auto& [key, item] : snap)
         if (!(std::isfinite(item.chaosEach) && item.chaosEach > 0.f)) names.push_back(item.name);

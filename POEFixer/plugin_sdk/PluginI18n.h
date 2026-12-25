@@ -1,14 +1,12 @@
-// PluginI18n.h — plugin localization: the plugin's own texts follow the program's UI language.
+// PluginI18n.h: the plugin's own texts follow the program's UI language.
 //
-// Header-only; included by PluginSDK.h (and PluginUi.h for the kit texts), so a plugin never
-// includes it itself. Depends on the C++ standard library, PluginAbi.h and <Windows.h> only
-// (no min/max macro use: it compiles next to a Windows.h included without NOMINMAX).
+// Included by PluginSDK.h (and PluginUi.h for the kit texts): a plugin never includes it itself.
+// It uses no min/max, so it compiles next to a Windows.h included without NOMINMAX.
 //
-// A plugin ships its texts as flat JSON files next to its DLL:
+// A plugin ships its texts as flat JSON files next to its DLL, one per program language (en, pt_BR,
+// ru, th, de, fr, es, ja, ko, zh_TW), all with the same keys:
 //
 //     Plugins/<Name>/lang/en.json      { "settings_show_monsters": "Show monsters", ... }
-//     Plugins/<Name>/lang/ru.json      the same keys, Russian texts
-//     ... one file per program language (en, pt_BR, ru, th, de, fr, es, ja, ko, zh_TW)
 //
 // and the English file compiled in: `python tools/plugin_i18n/gen.py Plugins/<Name>` writes
 // src/lang_en.generated.h (lang_en.generated.h without src/), included ONCE, in one .cpp, after
@@ -21,27 +19,25 @@
 //     static constexpr const char* kTabs[] = { I18n::Key("tab_loot"), I18n::Key("tab_map") };  // keys
 //
 // Rules (python tools/plugin_i18n/gen.py --gate checks the files and the sources):
-//   * Every widget whose label is its ImGui id takes TrId (Checkbox, Button, TreeNode,
-//     BeginTabItem, Selectable, CollapsingHeader, MenuItem, Combo, TableSetupColumn): the id
-//     stays the key's in every language, so open/closed state and saved layouts survive a
-//     language switch.
-//   * Texts are never printf formats: no %d / %s in a value (pass them to TextUnformatted, not
-//     Text); placeholders are named ({count}) and filled by TrF, whose argument names must be
-//     exactly the text's placeholders.
-//   * Nothing translated lives in a static: a table holds keys, written I18n::Key("..."), and
-//     looks their texts up when it draws (or rebuilds its cache when Revision() moves).
-//   * Every key of lang/en.json is used: a literal of Tr / TrF / TrId / Key, or a key a plugin
-//     builds at run time under a prefix it lists in lang/dynamic_prefixes.txt.
+//   * Every widget whose label is its ImGui id takes TrId (Checkbox, Button, TreeNode, BeginTabItem,
+//     Selectable, CollapsingHeader, MenuItem, Combo, TableSetupColumn): the id stays the key's in
+//     every language, so open/closed state and saved layouts survive a language switch.
+//   * Texts are never printf formats: no %d / %s in a value (TextUnformatted, not Text). Placeholders
+//     are named ({count}) and filled by TrF, whose argument names must be exactly the text's.
+//   * Nothing translated lives in a static: a table holds keys, written I18n::Key("..."), and looks
+//     their texts up when it draws (or rebuilds its cache when Revision() moves).
+//   * Every key of lang/en.json is used: a literal of Tr / TrF / TrId / Key, or a key a plugin builds
+//     at run time under a prefix it lists in lang/dynamic_prefixes.txt.
 //   * Layout is code: no leading, trailing or doubled spaces in a value (Indent / SameLine).
 //
-// Lookup order: the current language's file, then the embedded English, then the key itself.
-// Every table loaded is kept for the DLL's lifetime (at most ten), so a pointer Tr / TrId /
-// KitText returned stays valid after a language switch. On an older host (before desktop 371)
-// or before the host told the language, everything is English. Any thread.
+// Lookup order: the current language's file, then the embedded English, then the key itself. English
+// also on a host before desktop 371 and before the host told the language. Any thread. Every table
+// loaded is kept for the DLL's lifetime, so a pointer Tr / TrId / KitText returned stays valid after a
+// language switch.
 //
-// The host tells the language through HostAbi::get_ui_language: the SDK asks it whenever the host
-// binds the plugin's ImGui (PluginSDK_BindImGui) and, at most every 250 ms, from Tr / TrF / TrId /
-// KitText / Language / Revision themselves (the host binds only when an ImGui context changes).
+// The language comes from HostAbi::get_ui_language, asked whenever the host binds the plugin's ImGui
+// (PluginSDK_BindImGui, only when the ImGui context changes) and, at most every 250 ms, from Tr / TrF /
+// TrId / KitText / Language / Revision themselves.
 #pragma once
 #ifndef POEFIXER_PLUGIN_I18N_H
 #define POEFIXER_PLUGIN_I18N_H 1
@@ -66,9 +62,7 @@
 
 namespace PluginSDK::I18n {
 
-// ---------------------------------------------------------------------------------------------
 // The lang/<code>.json reader: one flat JSON object whose values are all strings.
-// ---------------------------------------------------------------------------------------------
 enum class ParseError : uint8_t {
     None,
     TooLarge,        // more than 1 MiB
@@ -269,9 +263,7 @@ inline ParseError ParseFlatJson(std::string_view utf8, std::unordered_map<std::s
     return ParseError::None;
 }
 
-// ---------------------------------------------------------------------------------------------
-// The embedded English (written by tools/plugin_i18n/gen.py into lang_en.generated.h)
-// ---------------------------------------------------------------------------------------------
+// The embedded English, written by tools/plugin_i18n/gen.py into lang_en.generated.h.
 struct Entry {
     const char* key;
     const char* text;
@@ -294,10 +286,17 @@ struct Table {
     std::unordered_map<std::string, Text, Hash, std::equal_to<>> texts;
 };
 
-// The host's kit texts (plugin_kit_*) in one UI language, fetched on first use. A null entry is
-// a key the host refused: the caller's English literal.
+// One of the host's kit texts (plugin_kit_*) and the UI-language revision it was asked in. A null
+// text is a key the host refused: the caller's English literal.
+struct KitEntry {
+    uint64_t revision = 0;
+    std::unique_ptr<std::string> text;
+};
+
+// The host's kit texts in one UI language, fetched on first use and asked again after the host
+// loaded the language again (a language the user added can get new texts under the same code).
 struct KitCache {
-    std::unordered_map<std::string, std::unique_ptr<std::string>, Hash, std::equal_to<>> texts;
+    std::unordered_map<std::string, KitEntry, Hash, std::equal_to<>> texts;
 };
 
 // One UI language this DLL has seen: kept for the DLL's lifetime.
@@ -334,6 +333,7 @@ struct Globals {
     std::string directoryUtf8;
     std::vector<std::unique_ptr<LanguageSlot>> slots;     // this directory's languages
     std::vector<std::unique_ptr<LanguageSlot>> retired;   // earlier directories' (pointers stay valid)
+    std::vector<std::unique_ptr<std::string>> retiredKitTexts;   // kit texts the host changed (the same)
     std::unique_ptr<Table> englishOwner;
     std::unordered_map<std::string, std::unique_ptr<std::string>, Hash, std::equal_to<>> missingIds;
     bool capLogged = false;
@@ -596,9 +596,7 @@ inline void SetPollIntervalMs(uint64_t ms) { G().pollIntervalMs.store(ms, std::m
 
 }  // namespace Detail
 
-// ---------------------------------------------------------------------------------------------
 // The API
-// ---------------------------------------------------------------------------------------------
 
 // A key written where it is not looked up yet (a static table of keys, an argument passed on):
 // the key itself, at compile time. It marks the literal for tools/plugin_i18n/gen.py --gate, which
@@ -666,7 +664,7 @@ inline uint64_t Revision() {
 }
 
 // The host's own text for a kit key ("plugin_kit_yes": PluginUi.h's shared labels) in the UI
-// language, fetched once per language and kept; `englishLiteral` whenever the host has none (an
+// language, fetched once per language load and kept; `englishLiteral` whenever the host has none (an
 // older host, an unknown key, not attached).
 inline const char* KitText(const char* kitKey, const char* englishLiteral) {
     const char* literal = englishLiteral ? englishLiteral : "";
@@ -679,8 +677,9 @@ inline const char* KitText(const char* kitKey, const char* englishLiteral) {
     if (!state || !state->kit) return literal;
     std::lock_guard<std::mutex> lock(g.mutex);
     auto& texts = state->kit->texts;
-    const auto it = texts.find(std::string_view(kitKey));
-    if (it != texts.end()) return it->second ? it->second->c_str() : literal;
+    auto it = texts.find(std::string_view(kitKey));
+    const char* known = it != texts.end() && it->second.text ? it->second.text->c_str() : literal;
+    if (it != texts.end() && it->second.revision >= state->revision) return known;
     char buffer[512];
     buffer[0] = '\0';
     const int32_t n = host->get_host_text(kitKey, buffer, static_cast<int32_t>(sizeof(buffer)));
@@ -689,13 +688,17 @@ inline const char* KitText(const char* kitKey, const char* englishLiteral) {
     char code[32] = {};
     uint64_t revision = 0;
     host->get_ui_language(code, static_cast<int32_t>(sizeof(code)), &revision);
-    if (revision != state->revision) return literal;
-    if (n <= 0 || n >= static_cast<int32_t>(sizeof(buffer))) {
-        texts.emplace(kitKey, nullptr);
-        return literal;
-    }
-    const auto stored = texts.emplace(kitKey, std::make_unique<std::string>(buffer, static_cast<size_t>(n))).first;
-    return stored->second->c_str();
+    if (revision != state->revision) return known;
+    const bool refused = n <= 0 || n >= static_cast<int32_t>(sizeof(buffer));
+    const std::string_view answer = refused ? std::string_view() : std::string_view(buffer, static_cast<size_t>(n));
+    if (it == texts.end()) it = texts.try_emplace(kitKey).first;
+    Detail::KitEntry& entry = it->second;
+    entry.revision = revision;
+    if (entry.text && (refused || *entry.text != answer))
+        g.retiredKitTexts.push_back(std::move(entry.text));   // a pointer handed out stays valid
+    if (refused) return literal;
+    if (!entry.text) entry.text = std::make_unique<std::string>(answer);
+    return entry.text->c_str();
 }
 
 }  // namespace PluginSDK::I18n

@@ -117,6 +117,9 @@
     <ClInclude Include="lib\nlohmann\json.hpp" />
     <ClInclude Include="src\FarmDb.h" />
     <ClInclude Include="src\FarmTypes.h" />
+    <ClInclude Include="src\FrameGate.h" />
+    <ClInclude Include="src\ToneGate.h" />
+    <ClInclude Include="src\ConfigFile.h" />
     <ClInclude Include="src\FarmTracker.h" />
     <ClInclude Include="src\XpTracker.h" />
     <ClInclude Include="src\MapXpTracker.h" />

@@ -3,8 +3,8 @@
 
 struct SettingsDeps;
 
-// Per-plugin view state. Cached rows are indices/IDs, never retained MapRun
-// pointers; the tracker owns history and applies mutations after drawing.
+// The Statistics tab. It keeps indices and database ids of runs, never pointers: the tracker owns the
+// history and changes it.
 class StatisticsView {
 public:
     StatisticsView();

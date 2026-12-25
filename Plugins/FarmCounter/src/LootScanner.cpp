@@ -8,16 +8,9 @@ using Clock = std::chrono::steady_clock;
 static constexpr int kBackpackId = 1;    // "MainInventory1"
 static constexpr int kHandId     = 13;   // "Cursor1": the item held on the cursor
 
-// Build a name->InvSnapshot map from the player backpack. Ported from the old
-// monolith's BuildSnapshot (FarmCounter.cpp:1686-1717); the price block now goes
-// through PriceProvider::LookupItem (the core price service by item identity, by
-// name on an older host, + local custom prices) instead of the deleted in-plugin
-// price DB + custom map.
-std::unordered_map<std::string, InvSnapshot>
-LootScanner::BuildSnapshot(const PluginSDK::Inventory& inv) {
-    std::unordered_map<std::string, InvSnapshot> snap;
+Backpack LootScanner::BuildSnapshot(const PluginSDK::Inventory& inv) {
+    Backpack snap;
     std::unordered_set<uintptr_t> seen;
-    // The host's by-item answers are kept for the area and the price revision (ItemQuoteCache).
     if (m_ctx) m_quotes.Sync(m_expectedAreaCounter, m_ctx->Prices.GetRevision());
     for (const auto& item : inv.Items) {
         if (item.Address == 0) continue;
@@ -27,28 +20,20 @@ LootScanner::BuildSnapshot(const PluginSDK::Inventory& inv) {
         else if (!item.BaseTypeName.empty()) name = item.BaseTypeName;
         else continue;
         int stack  = (item.StackCount > 1) ? item.StackCount : 1;
-        int rarity = std::clamp(item.Rarity, 0, 3);
         auto& s = snap[name];
         s.name         = name;
         s.uniqueName   = item.UniqueName;
         s.baseTypeName = item.BaseTypeName;
         s.stackCount  += stack;
-        s.rarity       = rarity;
         if (s.chaosEach == 0.0f && m_prices) {
-            // By the item's identity on a 371+ host (works in every game language), else by name.
             auto p = m_prices->LookupItem(item.Address, name, &m_quotes);
-            // The host price DB aliases each base type to the most expensive
-            // unique on that base (e.g. "Utility Belt" -> Mageblood, "Sapphire"
-            // -> Voices). Such a unique-category price is valid ONLY for an
-            // actually-Unique item; a Normal/Magic/Rare base sharing the type
-            // would otherwise inherit it (OwnsUniquePrice). Asked only when a
-            // unique-category price actually hit, so non-unique loot
-            // (currency/runes/gems) never pays for a memory read.
+            // Asked only about a price of a unique category: OwnsUniquePrice can cost a read of the game,
+            // which currency, runes and gems never need.
             if (p.found && PriceProvider::IsUniqueCategory(p.category) && !OwnsUniquePrice(item, p.pricedBy))
                 p.found = false;
             if (p.found) {
                 s.chaosEach = p.chaos;
-                s.iconPath  = p.iconPath;  // resolved by the same lookup (render does zero price lookups); only for a kept price so a white base never shows the unique's icon
+                s.iconPath  = p.iconPath;  // only with a kept price: a white base must not show the unique's icon
             }
         }
     }
@@ -56,8 +41,8 @@ LootScanner::BuildSnapshot(const PluginSDK::Inventory& inv) {
 }
 
 // Whether a unique-category price belongs to this item. item.UniqueName alone never tells: the
-// host fills it from the item's Words, which an identified rare carries too (its random two-word
-// name), so a rare Sapphire called "Oblivion Hope" was counted at the price of Voices.
+// host fills it from the item's Words, which an identified rare has too (its random two-word name),
+// and a rare Sapphire called "Oblivion Hope" must not get the price of a unique jewel.
 bool LootScanner::OwnsUniquePrice(const PluginSDK::InventoryItem& item, const std::string& pricedBy) const {
     const bool named = !item.UniqueName.empty();
     // Priced by its identity: the host looks a unique up by its own name and a rare by its base
@@ -73,18 +58,20 @@ bool LootScanner::OwnsUniquePrice(const PluginSDK::InventoryItem& item, const st
     return rarity == 3;
 }
 
-// A read asks the host for a targeted scan and looks every 30ms for its result. One read a second, or
-// at once after RequestNow. It waits for a scan completed after its own request (another plugin's can be
-// older) and asks again when none came: the host keeps one waiting request, and another plugin's full
-// scan takes its place. A full scan never tells what the cursor holds, nor the backpack while no panel
-// shows it. How long it waits before asking again follows the host's own pace: on a slow one every
-// needless request is another long scan. After a second any backpack scan not read yet will do: the host holds plugin scans back while its
-// own automation runs, and scans by itself. A cursor that does not answer for three seconds is taken to
-// hold what it held before.
-bool LootScanner::RequestAndRead(std::unordered_map<std::string, InvSnapshot>& out) {
+// A read asks the host for a targeted scan and looks every 30 ms for its result. One read a second, or at
+// once after RequestNow.
+//   - It waits for a scan completed after its own request (another plugin's can be older) and asks again
+//     when none came: the host keeps one waiting request, and another plugin's full scan takes its place.
+//     A full scan does not tell what the cursor holds, nor the backpack while no panel shows it.
+//   - How long it waits before asking again (m_patience) follows the host's own pace: on a slow one every
+//     needless request is another long scan.
+//   - After a second any backpack scan not read yet will do: the host refuses plugin scans while its own
+//     automation runs, and scans by itself then.
+//   - A cursor that does not answer for three seconds is taken to hold what it held before.
+bool LootScanner::RequestAndRead(Backpack& out) {
     const auto now = Clock::now();
     if (m_step == Step::Idle) {
-        if (!m_requestNow && now - m_lastScan < std::chrono::milliseconds(1000)) return false;
+        if (!ReadDue()) return false;
         m_requestNow = false;
         m_lastScan = now;
         Request(m_watchHand && !m_handKnown ? Step::HandBefore : Step::Backpack, now);
@@ -94,7 +81,7 @@ bool LootScanner::RequestAndRead(std::unordered_map<std::string, InvSnapshot>& o
     m_lastLook = now;
     const bool backpack = m_step == Step::Backpack;
     const bool overdue = now - m_requestedAt >= std::chrono::milliseconds(backpack ? 1000 : 3000);
-    std::unordered_map<std::string, InvSnapshot> snap;
+    Backpack snap;
     uint64_t stamp = 0;
     bool read = ReadPublished(backpack ? kBackpackId : kHandId, snap, backpack, &stamp);
     // The scan published already is older than the request. One under way when the request was made is
@@ -159,11 +146,11 @@ ReadSpan LootScanner::SpanOf(uint64_t stamp, Clock::time_point from, Clock::time
     return {from, now};
 }
 
-bool LootScanner::ReadCurrent(std::unordered_map<std::string, InvSnapshot>& out, uint64_t* scanStamp) {
+bool LootScanner::ReadCurrent(Backpack& out, uint64_t* scanStamp) {
     return ReadPublished(kBackpackId, out, false, scanStamp);
 }
 
-bool LootScanner::ReadPublished(int id, std::unordered_map<std::string, InvSnapshot>& out, bool requireNew, uint64_t* scanStamp) {
+bool LootScanner::ReadPublished(int id, Backpack& out, bool requireNew, uint64_t* scanStamp) {
     if (!m_ctx) return false;
     auto coherent = m_ctx->Inventory.ReadSnapshot(id);
     std::vector<PluginSDK::Inventory> legacy;
@@ -174,17 +161,15 @@ bool LootScanner::ReadPublished(int id, std::unordered_map<std::string, InvSnaps
             (requireNew && coherent.ScanStamp == m_lastConsumedStamp)) return false;
         player = &coherent.Value;
     } else {
-        // Old hosts do not expose ItemsRead/current-area/completed-scan identity.
-        // Retain their nonempty compatibility, but never certify ambiguous empty
-        // metadata as a baseline. No separate readiness/GetAll race on new hosts.
+        // An older host tells neither the area nor the scan, nor whether the items were read at all: a
+        // backpack with items is accepted, an empty one never.
         legacy = m_ctx->Inventory.GetAll();
         for (const auto& inv : legacy)
             if (inv.InventoryId == id) { player = &inv; break; }
         if (!player || player->Items.empty()) return false;
     }
-    // Zero dimensions describe unloaded inventories. Grid.Valid describes panel
-    // visibility and must not gate a closed backpack. The coherent host producer
-    // additionally verifies actual items were read for this published area.
+    // No dimensions: the inventory is not loaded. Grid.Valid is not asked: it tells whether the panel is
+    // visible, and a closed backpack counts, too.
     if (!player || !player->Address || player->TotalBoxesX <= 0 || player->TotalBoxesY <= 0 ||
         player->TotalBoxesX > 1024 || player->TotalBoxesY > 1024 ||
         static_cast<int64_t>(player->TotalBoxesX) * player->TotalBoxesY > 65536) return false;

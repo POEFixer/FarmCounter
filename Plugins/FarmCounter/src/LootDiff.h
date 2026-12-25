@@ -1,14 +1,20 @@
 #pragma once
-// LootDiff.h — pure loot diff/merge. std-only.
+// What is loot between two backpack reads: pure functions, std-only.
 #include "FarmTypes.h"
+#include <algorithm>
 #include <string>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
 
+inline int CountOf(const Backpack& backpack, const std::string& name) {
+    const auto it = backpack.find(name);
+    return it == backpack.end() ? 0 : it->second.stackCount;
+}
+
 inline std::vector<LootEntry> DiffLoot(
-    const std::unordered_map<std::string, InvSnapshot>& baseline,
-    const std::unordered_map<std::string, InvSnapshot>& current,
+    const Backpack& baseline,
+    const Backpack& current,
     const std::vector<LootEntry>& carryover)
 {
     std::unordered_map<std::string, LootEntry> merged;
@@ -20,21 +26,19 @@ inline std::vector<LootEntry> DiffLoot(
 
     for (const auto& name : allNames) {
         int curStack = 0, baseStack = 0;
-        float chaosEach = 0.0f; int rarity = 0;
+        float chaosEach = 0.0f;
         std::string iconPath;
         auto curIt  = current.find(name);
         auto baseIt = baseline.find(name);
-        if (curIt != current.end())  { curStack = curIt->second.stackCount;  chaosEach = curIt->second.chaosEach;  rarity = curIt->second.rarity; iconPath = curIt->second.iconPath; }
-        if (baseIt != baseline.end()){ baseStack = baseIt->second.stackCount; if (chaosEach==0.0f) chaosEach = baseIt->second.chaosEach; if (!rarity) rarity = baseIt->second.rarity; if (iconPath.empty()) iconPath = baseIt->second.iconPath; }
+        if (curIt != current.end())  { curStack = curIt->second.stackCount;  chaosEach = curIt->second.chaosEach;  iconPath = curIt->second.iconPath; }
+        if (baseIt != baseline.end()){ baseStack = baseIt->second.stackCount; if (chaosEach==0.0f) chaosEach = baseIt->second.chaosEach; if (iconPath.empty()) iconPath = baseIt->second.iconPath; }
         int diff = curStack - baseStack;
         auto slotIt = merged.find(name);
-        // diff==0 still matters for an existing carryover slot: it may have been
-        // captured while the price DB was loading (chaosEach 0) — refresh its
-        // price/icon from the freshly priced snapshots instead of skipping.
+        // An unchanged item of an earlier visit goes on: it may have been recorded without a price or an
+        // icon while the prices were loading, and gets them from these reads.
         if (diff == 0 && slotIt == merged.end()) continue;
         LootEntry& slot = (slotIt != merged.end()) ? slotIt->second : merged[name];
         slot.name = name; slot.stackCount += diff;
-        if (rarity) slot.rarity = rarity;
         if (slot.chaosEach == 0.0f) slot.chaosEach = chaosEach;
         if (slot.iconPath.empty()) slot.iconPath = iconPath;
     }
@@ -50,9 +54,7 @@ inline std::vector<LootEntry> DiffLoot(
 // pickedUp(name, change) answers how many of an item came from the ground meanwhile: those stay loot. Of
 // items added (change > 0) no more than that; when some left the backpack any number can have come.
 template <class PickedUp>
-inline void AbsorbMove(std::unordered_map<std::string, InvSnapshot>& baseline,
-                       const std::unordered_map<std::string, InvSnapshot>& previous,
-                       const std::unordered_map<std::string, InvSnapshot>& current, PickedUp pickedUp) {
+inline void AbsorbMove(Backpack& baseline, const Backpack& previous, const Backpack& current, PickedUp pickedUp) {
     auto shift = [&](const std::string& name, const InvSnapshot& item, int count) {
         if (count == 0) return;
         count -= pickedUp(name, count);
@@ -64,24 +66,61 @@ inline void AbsorbMove(std::unordered_map<std::string, InvSnapshot>& baseline,
         if (base.chaosEach == 0.0f) base.chaosEach = item.chaosEach;
         if (base.iconPath.empty()) base.iconPath = item.iconPath;
     };
-    for (const auto& [name, item] : current) {
-        const auto before = previous.find(name);
-        shift(name, item, item.stackCount - (before == previous.end() ? 0 : before->second.stackCount));
-    }
+    for (const auto& [name, item] : current) shift(name, item, item.stackCount - CountOf(previous, name));
     for (const auto& [name, item] : previous)
         if (!current.contains(name)) shift(name, item, -item.stackCount);
 }
 
-// True when two inventory snapshots hold the same items by NAME and STACKCOUNT.
-// The game fills the backpack item list a delay after map-enter (~10-15s), so the
-// first non-empty read can be a PARTIAL inventory. A baseline is only locked once two
-// consecutive reads agree, else late-arriving items would mis-count as loot.
-inline bool SnapshotStable(const std::unordered_map<std::string, InvSnapshot>& a,
-                           const std::unordered_map<std::string, InvSnapshot>& b) {
+// Whether two reads hold the same items in the same numbers. The game fills the backpack's list only by and
+// by after an area change (10 to 15 s), so a read can show a part of it. A new map's baseline is therefore
+// locked by two equal reads in a row: items listed later would count as loot.
+inline bool SnapshotStable(const Backpack& a, const Backpack& b) {
     if (a.size() != b.size()) return false;
     for (const auto& kv : a) {
         auto it = b.find(kv.first);
         if (it == b.end() || it->second.stackCount != kv.second.stackCount) return false;
     }
     return true;
+}
+
+// Whether `now` shows everything that was `carried` into the area. While it does not, the game is still
+// filling its list, or the missing items were put away after `carried` was read.
+inline bool ShowsAll(const Backpack& now, const Backpack& carried) {
+    return std::ranges::all_of(carried, [&](const auto& entry) { return CountOf(now, entry.first) >= entry.second.stackCount; });
+}
+
+// Whether `now` shows more of what was carried in than the read before it: the list was still filling.
+inline bool ShowsMore(const Backpack& now, const Backpack& before, const Backpack& carried) {
+    return std::ranges::any_of(carried, [&](const auto& entry) {
+        return (std::min)(CountOf(now, entry.first), entry.second.stackCount) > CountOf(before, entry.first);
+    });
+}
+
+// The backpack a run goes on from when its map is entered again. `away` was read outside the map, where
+// nothing is loot; `entered` right after the return, before anybody can have picked anything up (null when
+// no read came that soon). Whatever `now` holds beyond the result is loot of the run. An item of `away`
+// that `now` is missing is neither lost nor found: the result has as many as `now`.
+inline Backpack ResumeBaseline(const Backpack& away, const Backpack* entered, const Backpack& now) {
+    Backpack base;
+    if (entered) base = *entered;
+    for (const auto& [name, item] : away) {
+        const int count = CountOf(now, name);
+        if (count == 0) base.erase(name);
+        else if (count < item.stackCount) base[name] = now.at(name);
+        else if (CountOf(base, name) < item.stackCount) base[name] = item;   // not listed yet at the entry
+    }
+    return base;
+}
+
+// What a run gained between its last read in the map and `after`, the first one behind the portal: only the
+// items there are more of. A list the game is still filling can only show fewer.
+inline std::vector<LootEntry> AddGains(const Backpack& last, const Backpack& after, const std::vector<LootEntry>& loot) {
+    Backpack had, has;
+    for (const auto& [name, item] : after) {
+        const auto it = last.find(name);
+        if (item.stackCount <= CountOf(last, name)) continue;
+        has.emplace(name, item);
+        if (it != last.end()) had.emplace(name, it->second);
+    }
+    return has.empty() ? loot : DiffLoot(had, has, loot);
 }

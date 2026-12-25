@@ -5,14 +5,19 @@
 
 namespace FarmStatistics {
 namespace {
-double Rate(double value, double fallback = 1.0) {
+double Rate(double value, double fallback) {
     return std::isfinite(value) && value > .0001 ? value : fallback;
+}
+// What a chaos amount of this run is divided by; 0 = not known.
+double Divisor(const MapRun& run, const Currency& currency) {
+    if (currency.kind == 0) return Rate(run.exaltedRate, Rate(currency.exalted, 0));
+    if (currency.kind == 1) return Rate(currency.divine, 0);
+    return 1;
 }
 double Convert(double chaos, const MapRun& run, const Currency& currency) {
     if (!std::isfinite(chaos)) return 0;
-    if (currency.kind == 0) return chaos / Rate(run.exaltedRate, Rate(currency.exalted));
-    if (currency.kind == 1) return chaos / Rate(currency.divine);
-    return chaos;
+    const double divisor = Divisor(run, currency);
+    return divisor > 0 ? chaos / divisor : chaos;
 }
 std::string Key(const MapRun& run, const CategoryResolver& resolver) {
     std::string key = resolver ? resolver(run.mapName) : run.mapName;
@@ -28,8 +33,8 @@ void Add(Summary& sum, const MapRun& run, size_t index, bool active, const Curre
     const int64_t seconds = (std::max)(0, run.durationSec);
     const double value = RunValue(run, currency);
     sum.seconds += seconds;
-    sum.chaos += std::isfinite(run.totalChaos) ? run.totalChaos : 0;
     sum.value += value;
+    sum.rated = sum.rated && HasRate(run, currency);
     if (!std::isfinite(run.totalChaos)) ++sum.invalidValues;
     sum.gold += run.goldGain;
     sum.hiveblood += run.hivebloodGain;
@@ -38,7 +43,6 @@ void Add(Summary& sum, const MapRun& run, size_t index, bool active, const Curre
     sum.kills[2] += run.killsRare; sum.kills[3] += run.killsUnique; sum.kills[4] += run.killsRogue;
     if (active) return;
     ++sum.completedRuns;
-    sum.completedSeconds += seconds;
     sum.completedValue += value;
     if (sum.bestRun == NoRun || value > sum.bestValue) { sum.bestRun = index; sum.bestValue = value; }
     if (sum.worstRun == NoRun || value < sum.worstValue) { sum.worstRun = index; sum.worstValue = value; }
@@ -54,6 +58,7 @@ int64_t Summary::Kills() const { return std::accumulate(kills.begin(), kills.end
 std::array<int64_t, 4> Summary::KillsByRarity() const {
     return {kills[0], kills[1], kills[2], kills[3] + kills[4]};
 }
+bool HasRate(const MapRun& run, const Currency& currency) { return Divisor(run, currency) > 0; }
 double RunValue(const MapRun& run, const Currency& currency) { return Convert(run.totalChaos, run, currency); }
 double RunRate(const MapRun& run, const Currency& currency) {
     return run.durationSec > 0 ? RunValue(run, currency) * 3600.0 / run.durationSec : 0;
@@ -83,6 +88,17 @@ Snapshot Build(const std::vector<MapRun>& runs, int activeIndex, const Filter& f
     return result;
 }
 
+SessionTotal OpenSession(const std::vector<MapRun>& runs, const Currency& currency) {
+    SessionTotal total;
+    for (const auto& run : runs) {
+        if (run.archived) continue;
+        ++total.runs;
+        total.value += RunValue(run, currency);
+        total.rated = total.rated && HasRate(run, currency);
+    }
+    return total;
+}
+
 std::vector<LootTotal> AggregateLoot(const std::vector<MapRun>& runs,
                                    const std::vector<size_t>& rows, const Currency& currency) {
     std::unordered_map<std::string, LootTotal> merged;
@@ -96,7 +112,7 @@ std::vector<LootTotal> AggregateLoot(const std::vector<MapRun>& runs,
             const double value = static_cast<double>(entry.chaosEach) * entry.stackCount;
             if (std::isfinite(value)) { item.chaos += value; item.value += Convert(value, run, currency); }
             if (item.iconPath.empty()) item.iconPath = entry.iconPath;
-            item.rarity = entry.rarity;
+            item.rated = item.rated && HasRate(run, currency);
         }
     }
     std::vector<LootTotal> result;

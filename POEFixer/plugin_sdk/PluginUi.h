@@ -1,44 +1,34 @@
-// PluginUi.h — the plugin UI kit: the look of the host's own settings tabs
-// (Health Bars, Atlas) for plugin settings, plus a few in-game overlay helpers.
+// PluginUi.h: the plugin UI kit, the look of the host's own settings tabs (Health Bars, Atlas) for
+// plugin settings, plus a few in-game overlay helpers. Header-only.
 //
-// Header-only. Depends on Dear ImGui, the C/C++ standard library and PluginI18n.h. All
-// text is passed in by the caller (translate it with PluginI18n.h's I18n::Tr / TrId); the
-// kit's own few labels ("Diagnostics", "Yes", "Clear", mouse and modifier key names) are
-// the host's texts in the program language (I18n::KitText, English on an older host,
-// keyboard key names always English). Colours are taken from
-// the LIVE ImGui style, which the host fills from the user's theme, so a plugin
-// follows every theme without naming one. Set ImGui's context from
-// ctx()->ImGuiContext at every entry point that draws (OnEnable, DrawUI,
-// DrawSettings): with "Separate menu window" DrawUI and DrawSettings run in two
-// different contexts. The host (366+) also binds it before each call.
+// All text is passed in by the caller (translate it with PluginI18n.h's I18n::Tr / TrId); the kit's own
+// few labels ("Diagnostics", "Yes", "Clear", mouse and modifier key names) are the host's texts in the
+// program language (I18n::KitText), keyboard key names always English. Colours are taken from the LIVE
+// ImGui style, which the host fills from the user's theme, so a plugin follows every theme without
+// naming one. Set ImGui's context from ctx()->ImGuiContext at every entry point that draws: with
+// "Separate menu window" DrawUI and DrawSettings run in two different contexts.
 //
-// ---------------------------------------------------------------------------
-// How a DrawSettings() should be laid out
-// ---------------------------------------------------------------------------
-//   * One card per section (BeginCard / EndCard): the card pads its content, so
-//     nothing touches the tab's edges. Leave ImGui::Spacing() between cards.
-//   * Each card starts with Heading(icon, "Title", "longer help"): the help
-//     becomes a "?" right after the title. Beside a control, a HelpMarker
-//     carries it.
-//   * Diagnostics (dry runs, scan state, what the plugin sees) go last, in
-//     BeginDiagnostics(tip) ... EndDiagnostics(): one closed card per plugin,
-//     the same everywhere.
-//   * Label-left rows share ONE measured column per block: build a LabelColumn
-//     with every label of the block, then call Row("Label") before each control.
-//     Never hard-code SameLine(120) or PushItemWidth(80).
-//   * Every non-obvious control gets a Tip(...) right after it (multi-line,
-//     wrapped). Put details behind "?", not in the label.
+// How a DrawSettings() should be laid out:
+//   * One card per section (BeginCard / EndCard): the card pads its content, so nothing touches the
+//     tab's edges. Leave ImGui::Spacing() between cards.
+//   * Each card starts with Heading(icon, "Title", "longer help"): the help becomes a "?" right after
+//     the title. Beside a control, a HelpMarker carries it.
+//   * Diagnostics (dry runs, scan state, what the plugin sees) go last, in BeginDiagnostics(tip) ...
+//     EndDiagnostics(): one closed card per plugin, the same everywhere.
+//   * Label-left rows share ONE measured column per block: build a LabelColumn with every label of the
+//     block, then call Row("Label") before each control. Never hard-code SameLine(120) or
+//     PushItemWidth(80).
+//   * Every non-obvious control gets a Tip(...) right after it (multi-line, wrapped). Put details behind
+//     "?", not in the label.
 //   * Dependent controls are dimmed (ImGui::BeginDisabled), never hidden.
-//   * Checkbox ids do not change with their text: Check("Label", "id", ...). The kit
-//     builds every "<text>###<id>" itself: the id always whole, a text beyond about
-//     500 bytes (a long Thai label) cut on a character boundary. Your own labels with
-//     an id: I18n::TrId, or std::string(text) + "###" + id; never snprintf them into a
-//     fixed buffer (an overflow drops the id).
-//   * Two columns only when WideEnoughForTwoColumns(); otherwise stack. Test at
-//     narrow widths and at font scales 0.8-1.5 (tools/plugin_ui_preview renders
-//     your settings to PNG at several widths and scales without the game).
-//   * No ImGui::BeginPopupModal (the overlay cannot hit-test a modal's
-//     backdrop): use ConfirmPopup.
+//   * Checkbox ids do not change with their text: Check("Label", "id", ...). The kit builds every
+//     "<text>###<id>" itself: the id always whole, a text beyond about 500 bytes (a long Thai label) cut
+//     on a character boundary. Your own labels with an id: I18n::TrId, or std::string(text) + "###" + id;
+//     never snprintf them into a fixed buffer (an overflow drops the id).
+//   * Two columns only when WideEnoughForTwoColumns(); otherwise stack. Test at narrow widths and at font
+//     scales 0.8-1.5 (tools/plugin_ui_preview renders your settings to PNG at several widths and scales
+//     without the game).
+//   * No ImGui::BeginPopupModal (the overlay cannot hit-test a modal's backdrop): use ConfirmPopup.
 //
 //     void DrawSettings() override {
 //         using namespace PluginUi;
@@ -54,8 +44,8 @@
 //         EndCard();
 //     }
 //
-// Every helper is allocation-free per frame except InputString (it grows the
-// string it edits) and LabelColumn's vector constructor.
+// Every helper is allocation-free per frame except InputString (it grows the string it edits),
+// LabelColumn's vector constructor and KeyName for a code it has no name for.
 #pragma once
 
 // (std::min)/(std::max) are parenthesized: Windows.h may define min/max macros.
@@ -74,9 +64,6 @@
 
 namespace PluginUi {
 
-// ---------------------------------------------------------------------------
-// Labels: the kit's "<text>###<id>" strings, built on the stack
-// ---------------------------------------------------------------------------
 namespace detail {
 // The size of a kit label buffer, NUL included. A translation may run three or four times the
 // English bytes (Thai), so a label is never formatted with a fixed-size printf, which would cut
@@ -122,9 +109,7 @@ inline const char* JoinLabel(char* out, size_t size, std::initializer_list<std::
 }
 } // namespace detail
 
-// ---------------------------------------------------------------------------
 // Colours, from the live style (the host writes the theme into it)
-// ---------------------------------------------------------------------------
 struct Palette {
     ImVec4 Text;            // primary text
     ImVec4 TextSecondary;   // explanations, captions
@@ -148,12 +133,9 @@ inline ImVec4 WithAlpha(ImVec4 c, float a) { c.w = a; return c; }
 inline float Luminance(const ImVec4& c) { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; }
 } // namespace detail
 
-// The host maps its theme tokens onto these style slots (gui/theme/ThemeManager):
-// Surface -> ChildBg, SurfaceVariant -> FrameBg, Hover / Pressed ->
-// FrameBgHovered / Active, BorderSubtle -> TableBorderLight, Accent ->
-// DragDropTarget, Success -> CheckMark. The secondary text sits between text and
-// disabled text, as the themes define it. Warning and Error are fixed semantic
-// colours readable on every host theme.
+// The host maps its theme tokens onto these style slots (gui/theme/ThemeManager.cpp; the two change
+// together). The secondary text sits between text and disabled text, as the themes define it. Warning
+// and Error are fixed semantic colours readable on every host theme.
 inline Palette Colors() {
     const ImGuiStyle& s = ImGui::GetStyle();
     Palette p;
@@ -177,10 +159,6 @@ inline Palette Colors() {
     return p;
 }
 
-// ---------------------------------------------------------------------------
-// Text helpers
-// ---------------------------------------------------------------------------
-
 // Wrapped, multi-line tooltip for the last item (also when it is disabled, so a
 // dimmed control still explains itself). Use '\n' for explicit line breaks.
 inline void Tip(const char* text) {
@@ -202,6 +180,19 @@ inline void HelpMarker(const char* text) {
     Tip(text);
 }
 
+namespace detail {
+// Cuts the text buf..end to `width` on a character boundary and ends it in "...", in place
+// (buf holds `size` bytes). Returns the new end.
+inline const char* CutToWidth(char* buf, size_t size, const char* end, float width) {
+    const float room = (std::max)(0.0f, width - ImGui::CalcTextSize("...").x);
+    const char* cut = buf;
+    ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize(), room, 0.0f, buf, end, &cut);
+    const size_t n = Utf8Prefix(std::string_view(buf, static_cast<size_t>(cut - buf)), size - 4);
+    std::memcpy(buf + n, "...", 4);
+    return buf + n + 3;
+}
+} // namespace detail
+
 // Heading of one block: an optional icon and a title over a separator, in the
 // accent colour. `help` puts a "?" right after the title, in a gap the separator
 // leaves for it, with the longer explanation as its tooltip.
@@ -209,10 +200,19 @@ inline void Heading(const char* icon, const char* title, const char* help = null
     char buf[detail::kLabelBytes];
     if (icon && icon[0]) detail::JoinLabel(buf, sizeof(buf), { icon, "  ", detail::Sv(title) }, nullptr);
     else detail::JoinLabel(buf, sizeof(buf), { detail::Sv(title) }, nullptr);
+    const char* end = ImGui::FindRenderedTextEnd(buf);
     const bool hasHelp = help && help[0];
-    const float gap = hasHelp ? ImGui::GetStyle().ItemSpacing.x + ImGui::CalcTextSize("?").x : 0.0f;
+    float gap = 0.0f;
+    if (hasHelp) {
+        // A title too long for the line is cut here, before the gap: ImGui would cut it only at the
+        // card's edge, with the "?" past it, where it is neither drawn nor hovered.
+        const ImGuiStyle& style = ImGui::GetStyle();
+        gap = style.ItemSpacing.x + ImGui::CalcTextSize("?").x;
+        const float room = ImGui::GetContentRegionAvail().x - style.SeparatorTextPadding.x * 2.0f - gap;
+        if (ImGui::CalcTextSize(buf, end).x > room) end = detail::CutToWidth(buf, sizeof(buf), end, room);
+    }
     ImGui::PushStyleColor(ImGuiCol_Text, Colors().Accent);
-    ImGui::SeparatorTextEx(0, buf, ImGui::FindRenderedTextEnd(buf), gap);
+    ImGui::SeparatorTextEx(0, buf, end, gap);
     ImGui::PopStyleColor();
     if (!hasHelp) return;
     ImGui::SameLine();   // SeparatorTextEx leaves the cursor at the end of the title
@@ -236,10 +236,6 @@ inline void Hint(const char* text) {
     ImGui::PopStyleColor();
 }
 
-// ---------------------------------------------------------------------------
-// Controls
-// ---------------------------------------------------------------------------
-
 // Checkbox whose ImGui id ("###id") does not change with its text, with a tip.
 inline bool Check(const char* label, const char* id, bool* v, const char* tip = nullptr) {
     char buf[detail::kLabelBytes];
@@ -249,10 +245,9 @@ inline bool Check(const char* label, const char* id, bool* v, const char* tip = 
     return changed;
 }
 
-// One block of label-left rows sharing ONE measured column: the widest label of
-// the block plus two item spacings, so a font scale or a long label never pushes
-// a control under its label. Build it where the block starts (it records the
-// block's left edge), every frame.
+// One block of label-left rows sharing ONE measured column: the widest label of the block plus two item
+// spacings, so a font scale or a long label never pushes a control under its label. Build it every frame
+// where the block starts: it records the block's left edge.
 class LabelColumn {
 public:
     LabelColumn(std::initializer_list<const char*> labels) { Measure(labels.begin(), labels.end()); }
@@ -513,9 +508,8 @@ inline void StatusPill(const char* text, ImU32 color) {
     ImGui::Dummy(size);
     if (!ImGui::IsItemVisible()) return;
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    // Every corner on a whole pixel: with ImGui 1.93's default stroke (inside the
-    // rectangle, no +0.5 offset) the 1 px border then covers exactly one pixel row.
-    // pillH is fractional at most font scales, so the bottom edge is snapped too.
+    // Every corner on a whole pixel (see SnapPx), the bottom edge too: pillH is fractional at most font
+    // scales.
     const float top = std::floor(pos.y + (size.y - pillH) * 0.5f + 0.5f);
     const ImVec2 p0(std::floor(pos.x + 0.5f), top),
                  p1(std::floor(pos.x + size.x + 0.5f), std::floor(top + pillH + 0.5f));
@@ -528,9 +522,7 @@ inline void StatusPill(const char* text, ImU32 color) {
                 text ? text : "");
 }
 
-// ---------------------------------------------------------------------------
-// Hotkeys: Windows virtual-key codes (what GetAsyncKeyState / SendInput use)
-// ---------------------------------------------------------------------------
+// Hotkeys are Windows virtual-key codes (what GetAsyncKeyState / SendInput use).
 namespace detail {
 struct KeyRow { ImGuiKey key; int vk; const char* name; };
 inline const KeyRow* KeyTable(int& count) {
@@ -580,16 +572,39 @@ inline const KeyRow* KeyTable(int& count) {
     count = static_cast<int>(sizeof(rows) / sizeof(rows[0]));
     return rows;
 }
-// The id of the HotkeyCapture currently waiting for a key (one per plugin DLL).
-inline ImGuiID& CapturingId() {
-    static ImGuiID id = 0;
-    return id;
+// The plugin's one key capture (per DLL; only the thread that draws touches it).
+struct CaptureState {
+    ImGuiID  id = 0;        // the HotkeyCapture waiting for a key, 0 = none
+    uint64_t seenMs = 0;    // GetTickCount64 when it was last drawn waiting
+    int      heldVk = 0;    // the key just bound, until it is released
+};
+inline CaptureState& Capture() {
+    static CaptureState state;
+    return state;
 }
+// A capture that was not drawn for this long has ended: its page was hidden or closed. Time, not
+// frame counts: DrawUI and DrawSettings may run in two ImGui contexts.
+inline constexpr uint64_t kCaptureStaleMs = 500;
 } // namespace detail
 
-// True while any HotkeyCapture of this plugin waits for a key: pause your own
-// hotkey handling meanwhile, so binding a key does not also trigger it.
-inline bool IsCapturingHotkey() { return detail::CapturingId() != 0; }
+// True while a HotkeyCapture of this plugin waits for a key (false once its page is no longer
+// drawn). To pause your own hotkeys use IsCapturingHotkey().
+inline bool IsWaitingForKey() {
+    const detail::CaptureState& capture = detail::Capture();
+    return capture.id != 0 && ::GetTickCount64() - capture.seenMs <= detail::kCaptureStaleMs;
+}
+
+// True while a HotkeyCapture of this plugin waits for a key, and then until the key it bound is
+// released: pause your own hotkey handling meanwhile, so binding a key does not also trigger it.
+// Call it from DrawUI / DrawSettings.
+inline bool IsCapturingHotkey() {
+    if (IsWaitingForKey()) return true;
+    int& heldVk = detail::Capture().heldVk;
+    if (heldVk == 0) return false;
+    if ((::GetAsyncKeyState(heldVk) & 0x8000) != 0) return true;
+    heldVk = 0;
+    return false;
+}
 
 // Name of a virtual-key code: "F5", "Mouse 4", "None" for 0, "Key 0xNN" otherwise.
 // Mouse buttons, the side-specific modifiers, "None" and "Key {code}" are the host's
@@ -627,18 +642,22 @@ inline const char* KeyName(int vk) {
 }
 
 // A key binding button: shows the bound key; click it, then press a key or a
-// mouse button (right, middle, 4, 5) to bind it, Esc or a click elsewhere to
-// cancel. With allowClear a quiet "Clear" button sets it to 0 (None). Its labels
-// are the host's texts in the program language (KitText). Stores a
-// Windows virtual-key code. Returns true when *vk changed. `id` must be unique
-// in the window ("##hotkey").
+// mouse button (right, middle, 4, 5) to bind it, Esc, a click elsewhere, another
+// window or a hidden page to cancel. With allowClear a quiet "Clear" button sets
+// it to 0 (None). Its labels are the host's texts in the program language
+// (KitText). Stores a Windows virtual-key code. Returns true when *vk changed.
+// `id` must be unique in the window ("##hotkey").
 inline bool HotkeyCapture(const char* id, int* vk, const char* tip = nullptr, bool allowClear = true) {
     if (!vk) return false;
     bool changed = false;
     ImGui::PushID(id);
     const ImGuiID self = ImGui::GetID("##capture");
-    ImGuiID& capturing = detail::CapturingId();
-    const bool waiting = capturing == self;
+    detail::CaptureState& capture = detail::Capture();
+    // A capture ends when its page was hidden (the key that shows the menu again is not a binding) and
+    // when the user goes to another window: the click there never reaches this ImGui context.
+    if (capture.id == self && (!IsWaitingForKey() || ImGui::GetIO().AppFocusLost)) capture.id = 0;
+    const bool waiting = capture.id == self;
+    if (waiting) capture.seenMs = ::GetTickCount64();
 
     char label[detail::kLabelBytes];
     detail::JoinLabel(label, sizeof(label),
@@ -654,13 +673,14 @@ inline bool HotkeyCapture(const char* id, int* vk, const char* tip = nullptr, bo
     Tip(tip);
 
     if (clicked && !waiting) {
-        capturing = self;
+        capture.id = self;
+        capture.seenMs = ::GetTickCount64();
     } else if (waiting) {
         int captured = -1;
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-            capturing = 0;
+            capture.id = 0;
         } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !hovered) {
-            capturing = 0;
+            capture.id = 0;
         } else {
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) captured = 0x02;
             else if (ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) captured = 0x04;
@@ -674,7 +694,8 @@ inline bool HotkeyCapture(const char* id, int* vk, const char* tip = nullptr, bo
             }
         }
         if (captured >= 0) {
-            capturing = 0;
+            capture.id = 0;
+            capture.heldVk = captured;   // also when it is the old key: its press is no hotkey either
             if (*vk != captured) { *vk = captured; changed = true; }
         }
     }
@@ -686,7 +707,7 @@ inline bool HotkeyCapture(const char* id, int* vk, const char* tip = nullptr, bo
         detail::JoinLabel(clearLabel, sizeof(clearLabel), { detail::Sv(PluginSDK::I18n::KitText("plugin_kit_clear", "Clear")) },
                           "clear");
         if (SubtleButton(clearLabel)) {
-            if (capturing == self) capturing = 0;
+            if (capture.id == self) capture.id = 0;
             if (*vk != 0) { *vk = 0; changed = true; }
         }
         ImGui::EndDisabled();
@@ -696,11 +717,7 @@ inline bool HotkeyCapture(const char* id, int* vk, const char* tip = nullptr, bo
     return changed;
 }
 
-// ---------------------------------------------------------------------------
-// In-game overlay drawing (ImDrawList: background / foreground lists or your
-// own transparent window)
-// ---------------------------------------------------------------------------
-
+// In-game overlay drawing (ImDrawList: background / foreground lists or your own transparent window)
 // Rounds to the nearest whole pixel: text and 1 px lines stay crisp. With ImGui
 // 1.93 (stroke inside the rectangle by default) pass snapped corners to AddRect
 // unchanged; never add the pre-1.93 +0.5 inset.
@@ -734,9 +751,7 @@ inline void Panel(ImDrawList* dl, const ImVec2& min, const ImVec2& max, float op
     const float rounding = SnapPx(ImGui::GetFontSize() * 0.35f);
     const int fillA = static_cast<int>(std::clamp(opacity, 0.0f, 1.0f) * 255.0f);
     dl->AddRectFilled(a, b, IM_COL32(12, 14, 18, fillA), rounding);
-    // ImGui 1.93 strokes inside the rectangle by default and adds no +0.5 itself:
-    // the snapped corners put the 1 px border exactly on the outer pixel ring (the
-    // pre-1.93 half-pixel inset would smear it over two half-alpha pixels).
+    // Snapped corners put the 1 px border exactly on the outer pixel ring (see SnapPx).
     dl->AddRect(a, b, IM_COL32(255, 255, 255, static_cast<int>(fillA * 0.14f)), rounding);
 }
 // Inner padding of a Panel, scaled with the font.

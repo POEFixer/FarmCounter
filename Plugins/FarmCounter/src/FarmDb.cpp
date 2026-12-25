@@ -7,8 +7,10 @@
 #include <map>
 #include <stdexcept>
 #include <charconv>
+#include <algorithm>
+#include <limits>
+#include <optional>
 
-// ── small statement helper (SekhemaHelper RunDatabase pattern) ────────────────
 namespace {
 void CheckSql(sqlite3* db, int code) {
     if (code != SQLITE_OK) throw std::runtime_error(sqlite3_errmsg(db));
@@ -16,8 +18,8 @@ void CheckSql(sqlite3* db, int code) {
 void ExecSql(sqlite3* db, const char* sql) {
     CheckSql(db, sqlite3_exec(db, sql, nullptr, nullptr, nullptr));
 }
-// A failed statement must stop the whole mutation. In particular SQLITE_FULL
-// may roll a transaction back itself; never continue later writes in autocommit.
+// A failed statement must end the whole change: SQLite may already have rolled the transaction back
+// itself (SQLITE_FULL), and a write after that would commit on its own.
 class Transaction {
 public:
     Transaction(sqlite3* db, bool write) : m_db(db) {
@@ -98,11 +100,10 @@ void ValidateColumns(const std::map<std::string, ColumnInfo>& actual,
         if (actual.at(name).primaryKey != position)
             throw std::runtime_error(std::string("Unsupported farm database primary key: ") + name);
 }
-int ReadMetaInteger(const std::string& value) {
+std::optional<int> ReadMetaInteger(const std::string& value) {
     int number = 0;
     const auto parsed = std::from_chars(value.data(), value.data() + value.size(), number);
-    if (parsed.ec != std::errc() || parsed.ptr != value.data() + value.size() || number < 0)
-        throw std::runtime_error("Invalid farm session metadata");
+    if (parsed.ec != std::errc() || parsed.ptr != value.data() + value.size() || number < 0) return std::nullopt;
     return number;
 }
 } // namespace
@@ -118,8 +119,7 @@ bool FarmDb::Open(const std::filesystem::path& pluginDir) {
         if (ec) throw std::runtime_error("Cannot create farm data directory: " + ec.message());
 
         fs::path dbPath = dataDir / "farmstats.db";
-        // sqlite3_open expects UTF-8 on Windows; build it from the wide form
-        // (path::string() would use the ANSI codepage — KillCount precedent).
+        // sqlite3_open takes UTF-8; path::string() would give the ANSI code page.
         std::wstring wide = dbPath.wstring();
         int needed = ::WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()),
                                            nullptr, 0, nullptr, nullptr);
@@ -134,17 +134,23 @@ bool FarmDb::Open(const std::filesystem::path& pluginDir) {
         ExecSql(m_db, "PRAGMA foreign_keys = ON;");
         { Stmt pragma(m_db, "PRAGMA foreign_keys;");
           if (!pragma.Step() || pragma.Int(0) != 1) throw std::runtime_error("Cannot enable farm database foreign keys"); }
-        // Write-ahead log with synchronous=NORMAL: a commit appends to the log instead of
-        // flushing a rollback journal and the database (the periodic save runs on the
-        // render thread). Where WAL is refused (a filesystem without shared-memory support)
-        // the default journal and synchronous=FULL stay, and Open still succeeds.
+        // Write-ahead log with synchronous=NORMAL: a commit on the render thread appends to the log
+        // instead of flushing a journal and the database. Where WAL is refused (a file system without
+        // shared memory) the default journal and synchronous=FULL stay, and Open still succeeds.
         bool wal = false;
         try { Stmt journal(m_db, "PRAGMA journal_mode = WAL;"); wal = journal.Step() && journal.Text(0) == "wal"; }
         catch (const std::exception&) {}
         if (wal) ExecSql(m_db, "PRAGMA synchronous = NORMAL;");
-        Transaction transaction(m_db, true);
-        CreateTables();
-        transaction.Commit();
+        // Another program may hold the write lock right now (a backup, a database viewer). Under WAL it
+        // keeps nobody from reading, so the lock is asked for only when the schema needs a change.
+        if (SchemaCurrent()) {
+            ValidateSchema();
+        } else {
+            Transaction transaction(m_db, true);
+            CreateTables();
+            ValidateSchema();   // a database that is not ours is left as it was
+            transaction.Commit();
+        }
         return true;
     } catch (const std::exception& error) {
         m_lastError = error.what();
@@ -179,6 +185,14 @@ template<class Action> bool FarmDb::Execute(Action&& action, bool write) {
         m_lastError = "Farm database operation failed";
     }
     return false;
+}
+
+bool FarmDb::SchemaCurrent() const {
+    const auto runs = Columns(m_db, "PRAGMA table_info(runs);");
+    if (!runs.contains("gold_gain") || !runs.contains("map_mods") || !runs.contains("kills_rogue")) return false;
+    Stmt others(m_db, "SELECT COUNT(*) FROM sqlite_master WHERE (type='table' AND name IN ('loot', 'meta')) "
+                      "OR (type='index' AND name IN ('idx_runs_session', 'idx_loot_run'));");
+    return others.Step() && others.Int(0) == 4;
 }
 
 void FarmDb::CreateTables() {
@@ -216,15 +230,18 @@ void FarmDb::CreateTables() {
         CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(archived, session_id);
         CREATE INDEX IF NOT EXISTS idx_loot_run ON loot(run_id);
     )");
-    // Check which known migration is needed. A duplicate-column exception must
-    // not hide a real corruption, permission, or incompatible-schema error.
+    // Only a missing column is added: ignoring a "duplicate column" error instead would also hide a
+    // damaged file, a missing permission or another schema.
     const auto before = Columns(m_db, "PRAGMA table_info(runs);");
     if (!before.contains("gold_gain"))
-        ExecSql(m_db, "ALTER TABLE runs ADD COLUMN gold_gain INTEGER NOT NULL DEFAULT 0;"); // v54
+        ExecSql(m_db, "ALTER TABLE runs ADD COLUMN gold_gain INTEGER NOT NULL DEFAULT 0;");
     if (!before.contains("map_mods"))
-        ExecSql(m_db, "ALTER TABLE runs ADD COLUMN map_mods TEXT NOT NULL DEFAULT '';"); // v55
+        ExecSql(m_db, "ALTER TABLE runs ADD COLUMN map_mods TEXT NOT NULL DEFAULT '';");
     if (!before.contains("kills_rogue"))
-        ExecSql(m_db, "ALTER TABLE runs ADD COLUMN kills_rogue INTEGER NOT NULL DEFAULT 0;"); // v56
+        ExecSql(m_db, "ALTER TABLE runs ADD COLUMN kills_rogue INTEGER NOT NULL DEFAULT 0;");
+}
+
+void FarmDb::ValidateSchema() const {
     ValidateColumns(Columns(m_db, "PRAGMA table_info(runs);"), {
         {"id", "INTEGER"}, {"map_name", "TEXT"}, {"started_at", "INTEGER"}, {"started_text", "TEXT"},
         {"duration_sec", "INTEGER"}, {"total_chaos", "REAL"}, {"exalted_rate", "REAL"},
@@ -239,9 +256,8 @@ void FarmDb::CreateTables() {
         {"key", "TEXT"}, {"value", "TEXT"}}, {{"key", 1}});
 }
 
-// Join / split the map-mod lines for the single map_mods TEXT column ('\n' sep;
-// the rendered lines never contain a bare newline of their own — combined lines
-// are stored as separate entries by the core renderer).
+// The modifier lines in the one column map_mods, separated by newlines. No line has a newline of its own:
+// the game's two-line texts reach the plugin with a literal backslash and n between them.
 static std::string JoinMods(const std::vector<std::string>& mods) {
     std::string s;
     for (size_t i = 0; i < mods.size(); ++i) { if (i) s += '\n'; s += mods[i]; }
@@ -291,9 +307,8 @@ bool FarmDb::LoadAll(std::vector<MapRun>& outputRuns, int& outputSeconds, int& o
             r.killsRogue    = s.Int(17);
             runs.push_back(std::move(r));
         }
-        // Attach loot per run (run counts are small; a query per run is fine here).
         for (auto& r : runs) {
-            Stmt l(m_db, "SELECT name, stack, chaos_each, rarity, icon_path "
+            Stmt l(m_db, "SELECT name, stack, chaos_each, icon_path "
                          "FROM loot WHERE run_id=?1 ORDER BY chaos_each*stack DESC;");
             l.BindI64(1, r.dbId);
             while (l.Step()) {
@@ -301,23 +316,23 @@ bool FarmDb::LoadAll(std::vector<MapRun>& outputRuns, int& outputSeconds, int& o
                 e.name       = l.Text(0);
                 e.stackCount = l.Int(1);
                 e.chaosEach  = (float)l.Real(2);
-                e.rarity     = l.Int(3);
-                e.iconPath   = l.Text(4);
+                e.iconPath   = l.Text(3);
                 r.loot.push_back(std::move(e));
             }
             if (r.sessionId > sessionIdMax) sessionIdMax = r.sessionId;
         }
-        // Session meta.
+        // Session meta. A damaged value costs no history: the session number follows from the runs, and
+        // the time the open session's maps took is the least it can have been active.
         {
+            int64_t openSec = 0;
+            for (const auto& r : runs) if (!r.archived && r.durationSec > 0) openSec += r.durationSec;
+            const int leastActive = static_cast<int>((std::min)(openSec, int64_t{(std::numeric_limits<int>::max)()}));
             Stmt m(m_db, "SELECT key, value FROM meta;");
             while (m.Step()) {
                 const std::string key = m.Text(0);
-                const std::string val = m.Text(1);
-                if (key == "session_active_sec") sessionActiveSec = ReadMetaInteger(val);
-                else if (key == "current_session_id") {
-                    int sid = ReadMetaInteger(val);
-                    if (sid > sessionIdMax) sessionIdMax = sid;
-                }
+                const auto value = ReadMetaInteger(m.Text(1));
+                if (key == "session_active_sec") sessionActiveSec = value.value_or(leastActive);
+                else if (key == "current_session_id") sessionIdMax = (std::max)(sessionIdMax, value.value_or(0));
             }
         }
     }, false);
@@ -368,7 +383,7 @@ void FarmDb::ReplaceLoot(int64_t runId, const std::vector<LootEntry>& loot) {
         s.BindText(2, e.name);
         s.BindInt (3, e.stackCount);
         s.BindReal(4, e.chaosEach);
-        s.BindInt (5, e.rarity);
+        s.BindInt (5, 0);   // rarity: never known, the column stays for older versions
         s.BindText(6, e.iconPath);
         s.Run();
     }
@@ -412,12 +427,14 @@ bool FarmDb::UpdateRun(const MapRun& run) {
     return Execute([&] { UpdateRunInner(run); });
 }
 
+void FarmDb::DeleteRunInner(int64_t dbId) {
+    // The loot by its own statement: not dependent on the foreign_keys pragma.
+    { Stmt s(m_db, "DELETE FROM loot WHERE run_id=?1;"); s.BindI64(1, dbId); s.Run(); }
+    { Stmt s(m_db, "DELETE FROM runs WHERE id=?1;");     s.BindI64(1, dbId); s.Run(); }
+}
+
 bool FarmDb::DeleteRun(int64_t dbId) {
-    return Execute([&] {
-        // Explicit child delete — independent of the foreign_keys pragma state.
-        { Stmt s(m_db, "DELETE FROM loot WHERE run_id=?1;"); s.BindI64(1, dbId); s.Run(); }
-        { Stmt s(m_db, "DELETE FROM runs WHERE id=?1;");     s.BindI64(1, dbId); s.Run(); }
-    });
+    return Execute([&] { DeleteRunInner(dbId); });
 }
 
 bool FarmDb::DeleteSession(int sessionId) {
@@ -473,7 +490,7 @@ bool FarmDb::SaveState(MapRun* liveRun, int sessionActiveSec, int currentSession
     return saved;
 }
 
-bool FarmDb::BeginNewSession(MapRun* oldLiveRun, int archivedSessionId, MapRun* freshRun) {
+bool FarmDb::BeginNewSession(MapRun* oldLiveRun, int archivedSessionId, MapRun* freshRun, int64_t discardRunId) {
     MapRun oldCandidate, freshCandidate;
     const bool saved = Execute([&] {
         if (oldLiveRun && oldLiveRun == freshRun)
@@ -483,6 +500,7 @@ bool FarmDb::BeginNewSession(MapRun* oldLiveRun, int archivedSessionId, MapRun* 
             if (oldCandidate.dbId == 0) InsertRunInner(oldCandidate);
             else UpdateRunInner(oldCandidate);
         }
+        if (discardRunId != 0) DeleteRunInner(discardRunId);
         ArchiveActiveRunsInner(archivedSessionId);
         SaveMetaInner(0, archivedSessionId);
         if (freshRun) {

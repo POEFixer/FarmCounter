@@ -1,6 +1,6 @@
 #include "Persistence.h"
+#include "ConfigFile.h"
 #include "PriceProvider.h"
-#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <fstream>
 #include <string>
@@ -13,23 +13,7 @@ using nlohmann::json;
 
 namespace {
 
-// Atomic replace: write <target>.tmp, then rename over the target so a crash
-// mid-write can never leave a truncated file.
-void WriteAtomic(const fs::path& target, const std::string& content) {
-    fs::path tmp = target;
-    tmp += ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary);
-        if (!f.is_open()) return;
-        f.write(content.data(), (std::streamsize)content.size());
-    }
-    std::error_code ec;
-    fs::rename(tmp, target, ec);   // replaces an existing target on Windows
-    if (ec) fs::remove(tmp, ec);   // failed swap: don't leave the orphan behind
-}
-
-// Type-checked json getters — nlohmann's value() throws on a type mismatch, and
-// config files are user-editable, so never trust the stored type.
+// Users edit these files by hand, and nlohmann's value() throws on another type: the getters check it.
 bool  GetB(const json& j, const char* k, bool  def) { auto it = j.find(k); return (it != j.end() && it->is_boolean())        ? it->get<bool>()  : def; }
 int GetI(const json& j, const char* k, int def) {
     const auto it = j.find(k);
@@ -55,7 +39,7 @@ float LegacyFloat(const std::string& text, float def) {
 }
 std::string GetS(const json& j, const char* k)      { auto it = j.find(k); return (it != j.end() && it->is_string())         ? it->get<std::string>() : std::string(); }
 
-// ── Legacy .txt fallbacks (read-only; kept so an update preserves configs) ───
+// The older .txt formats: only read, so an update keeps the user's configuration.
 
 void LoadSettingsLegacy(const fs::path& p, OverlaySettings& out) {
     std::ifstream f(p);
@@ -66,8 +50,7 @@ void LoadSettingsLegacy(const fs::path& p, OverlaySettings& out) {
         if (eq == std::string::npos) continue;
         std::string key = line.substr(0, eq);
         std::string val = line.substr(eq + 1);
-        if      (key == "WantsOverlay")      out.wantsOverlay      = (val == "1");
-        else if (key == "ShowItems")         out.showItems         = (val == "1");
+        if      (key == "ShowItems")         out.showItems         = (val == "1");
         else if (key == "ShowUnpriced")      out.showUnpriced      = (val == "1");
         else if (key == "ShowProfitPerHour") out.showProfitPerHour = (val == "1");
         else if (key == "OverlayCurrency")   { try { out.overlayCurrency = std::clamp(std::stoi(val), 0, 2); } catch (...) {} }
@@ -77,9 +60,7 @@ void LoadSettingsLegacy(const fs::path& p, OverlaySettings& out) {
         else if (key == "ItShow")            out.itShow     = (val == "1");
         else if (key == "ItSound")           out.itSound    = (val == "1");
         else if (key == "ItVolume")          out.itVolume = std::clamp(LegacyFloat(val, out.itVolume), 0.f, 1.f);
-        else if (key == "ItInMain")          out.itInMain   = (val == "1");
         else if (key == "ItSeparate")        out.itSeparate = (val == "1");
-        else if (key == "HbInMain")          out.hbInMain   = (val == "1");
         else if (key == "HbShow")            out.hbShow     = (val == "1");
         else if (key == "ItOverlayX")        out.itOverlayX = LegacyFloat(val, out.itOverlayX);
         else if (key == "ItOverlayY")        out.itOverlayY = LegacyFloat(val, out.itOverlayY);
@@ -91,7 +72,6 @@ void LoadSettingsLegacy(const fs::path& p, OverlaySettings& out) {
         else if (key == "HbWarnNearCap")     out.hbWarnNearCap  = (val == "1");
         else if (key == "HbWarnThreshold")   { try { out.hbWarnThreshold = std::clamp(std::stoi(val), 50000, 100000); } catch (...) {} }
         else if (key == "HbShowMapGains")    out.hbShowMapGains = (val == "1");
-        // Unknown keys are ignored (incl. legacy League= / RefreshIntervalMin=).
     }
 }
 
@@ -126,15 +106,9 @@ bool LoadCustomPricesLegacy(const fs::path& p, PriceProvider& pp) {
 
 } // namespace
 
-// ── Settings (config/settings.json) ─────────────────────────────────────────
-
-void SaveSettings(const fs::path& dir, const OverlaySettings& s) {
-    if (dir.empty()) return;   // no plugin root yet — never write into the host's CWD
-    fs::path cfg = dir / "config";
-    std::error_code ec;
-    fs::create_directories(cfg, ec);
+bool SaveSettings(const fs::path& dir, const OverlaySettings& s) {
+    if (dir.empty()) return false;   // no plugin root yet: the path would be the host's working directory
     json j;
-    j["wantsOverlay"]      = s.wantsOverlay;
     j["showItems"]         = s.showItems;
     j["visibleItemRows"]   = std::clamp(s.visibleItemRows, 1, 50);
     j["showUnpriced"]      = s.showUnpriced;
@@ -149,11 +123,9 @@ void SaveSettings(const fs::path& dir, const OverlaySettings& s) {
     j["itShow"]            = s.itShow;
     j["itSound"]           = s.itSound;
     j["itVolume"]          = s.itVolume;
-    j["itInMain"]          = s.itInMain;
     j["itSeparate"]        = s.itSeparate;
     j["itOverlayX"]        = s.itOverlayX;
     j["itOverlayY"]        = s.itOverlayY;
-    j["hbInMain"]          = s.hbInMain;
     j["hbShow"]            = s.hbShow;
     j["kcShow"]            = s.kcShow;
     j["kcShowNormal"]      = s.kcShowNormal;
@@ -164,20 +136,15 @@ void SaveSettings(const fs::path& dir, const OverlaySettings& s) {
     j["hbWarnNearCap"]     = s.hbWarnNearCap;
     j["hbWarnThreshold"]   = s.hbWarnThreshold;
     j["hbShowMapGains"]    = s.hbShowMapGains;
-    // error_handler replace: a stray invalid-UTF-8 byte must never throw here —
-    // this runs inside the host's ImGui frame (a throw corrupts host UI state).
-    WriteAtomic(cfg / "settings.json",
-                j.dump(4, ' ', false, json::error_handler_t::replace) + "\n");
+    return ConfigFile::Write(dir / "config" / "settings.json", j);
 }
 
-void LoadSettings(const fs::path& dir, OverlaySettings& out) {
-    const fs::path jsonPath = dir / "config" / "settings.json";
-    if (fs::exists(jsonPath)) {
-        std::ifstream f(jsonPath);
-        if (!f.is_open()) return;
-        json j = json::parse(f, nullptr, /*allow_exceptions=*/false);
-        if (j.is_discarded() || !j.is_object()) return;
-        out.wantsOverlay      = GetB(j, "wantsOverlay",      out.wantsOverlay);
+StoredFile LoadSettings(const fs::path& dir, OverlaySettings& out) {
+    json j;
+    const StoredFile read = ConfigFile::Read(dir / "config" / "settings.json", j,
+        [](const json& document) { return document.is_object(); });
+    if (IsUnread(read)) return read;
+    if (read != StoredFile::Missing) {
         out.showItems         = GetB(j, "showItems",         out.showItems);
         // Clamp before converting: an edited JSON number may exceed int range.
         if (auto it = j.find("visibleItemRows"); it != j.end() && it->is_number())
@@ -194,11 +161,9 @@ void LoadSettings(const fs::path& dir, OverlaySettings& out) {
         out.itShow            = GetB(j, "itShow",            out.itShow);
         out.itSound           = GetB(j, "itSound",           out.itSound);
         out.itVolume          = std::clamp(GetF(j, "itVolume", out.itVolume), 0.f, 1.f);
-        out.itInMain          = GetB(j, "itInMain",          out.itInMain);
         out.itSeparate        = GetB(j, "itSeparate",        out.itSeparate);
         out.itOverlayX        = GetF(j, "itOverlayX",        out.itOverlayX);
         out.itOverlayY        = GetF(j, "itOverlayY",        out.itOverlayY);
-        out.hbInMain          = GetB(j, "hbInMain",          out.hbInMain);
         out.hbShow            = GetB(j, "hbShow",            out.hbShow);
         out.kcShow            = GetB(j, "kcShow",            out.kcShow);
         out.kcShowNormal      = GetB(j, "kcShowNormal",      out.kcShowNormal);
@@ -209,73 +174,87 @@ void LoadSettings(const fs::path& dir, OverlaySettings& out) {
         out.hbWarnNearCap     = GetB(j, "hbWarnNearCap",     out.hbWarnNearCap);
         out.hbWarnThreshold   = std::clamp(GetI(j, "hbWarnThreshold", out.hbWarnThreshold), 50000, 100000);
         out.hbShowMapGains    = GetB(j, "hbShowMapGains",    out.hbShowMapGains);
-        return;
+        return read;
     }
-    // One-time legacy fallback: pre-JSON installs keep their configuration (the
-    // next SaveSettings writes settings.json and the .txt is never read again).
     LoadSettingsLegacy(dir / "config" / "settings.txt", out);
+    return read;
 }
 
-// ── Custom prices (config/custom_prices.json) ───────────────────────────────
-//
-// Array of { "name": display name, "base": base type ("" for non-unique),
-//            "exalts": price in exalted orbs }.
+// custom_prices.json is an array of { "name": display name, "base": base type ("" for non-unique),
+// "exalts": price in exalted orbs }.
 
-void SaveCustomPrices(const fs::path& dir, const PriceProvider& pp) {
-    if (dir.empty()) return;   // no plugin root yet — never write into the host's CWD
-    fs::path cfg = dir / "config";
-    std::error_code ec;
-    fs::create_directories(cfg, ec);
-    // PriceProvider's map accessors are non-const; we only read through them here.
-    PriceProvider& m = const_cast<PriceProvider&>(pp);
+static StoredFile ReadCustomPrices(const fs::path& dir, PriceProvider& out) {
+    json arr;
+    const StoredFile read = ConfigFile::Read(dir / "config" / "custom_prices.json", arr,
+        [](const json& document) { return document.is_array(); });
+    if (read == StoredFile::Missing) {
+        const auto legacyPath = dir / "config" / "custom_prices.txt";
+        std::error_code ec;
+        const bool hasLegacy = fs::exists(legacyPath, ec);
+        return ec || (hasLegacy && !LoadCustomPricesLegacy(legacyPath, out)) ? StoredFile::Locked : read;
+    }
+    if (IsUnread(read)) return read;
+    for (const auto& e : arr) {
+        if (!e.is_object()) continue;
+        const std::string name = GetS(e, "name");
+        const float exalts     = GetF(e, "exalts", 0.f);
+        if (name.empty() || exalts <= 0.f) continue;
+        const std::string key = PriceProvider::ToLower(name);
+        out.Custom()[key]      = exalts;
+        out.CustomNames()[key] = name;
+        out.CustomBase()[key]  = GetS(e, "base");
+    }
+    return read;
+}
+
+bool SaveCustomPrices(const fs::path& dir, PriceProvider& pp) {
+    if (dir.empty()) return false;
+    pp.SetCustomUnsaved(true);
+    if (pp.CustomFile() == StoredFile::Locked) {
+        LoadCustomPrices(dir, pp);   // writes the joined list when the file can be read by now
+        return !pp.CustomUnsaved();
+    }
     json arr = json::array();
-    for (const auto& [key, exalts] : m.Custom()) {
+    for (const auto& [key, exalts] : pp.Custom()) {
         if (!std::isfinite(exalts) || exalts <= 0.f) continue;
-        auto itN = m.CustomNames().find(key);
-        auto itB = m.CustomBase().find(key);
+        auto itN = pp.CustomNames().find(key);
+        auto itB = pp.CustomBase().find(key);
         json e;
-        e["name"]   = (itN != m.CustomNames().end()) ? itN->second : key;
-        e["base"]   = (itB != m.CustomBase().end())  ? itB->second : std::string();
+        e["name"]   = (itN != pp.CustomNames().end()) ? itN->second : key;
+        e["base"]   = (itB != pp.CustomBase().end())  ? itB->second : std::string();
         e["exalts"] = exalts;
         arr.push_back(std::move(e));
     }
-    // error_handler replace: see SaveSettings — never throw inside the frame.
-    WriteAtomic(cfg / "custom_prices.json",
-                arr.dump(4, ' ', false, json::error_handler_t::replace) + "\n");
+    if (!ConfigFile::Write(dir / "config" / "custom_prices.json", arr)) return false;
+    pp.SetCustomFile(StoredFile::Loaded);
+    pp.SetCustomUnsaved(false);
+    return true;
 }
 
 void LoadCustomPrices(const fs::path& dir, PriceProvider& pp) {
-    // Re-enable reloads this same provider. Build a replacement so deleted
-    // overrides disappear, while a malformed/unreadable file preserves values.
-    PriceProvider replacement;
-    const fs::path jsonPath = dir / "config" / "custom_prices.json";
-    std::error_code ec;
-    const bool hasJson = fs::exists(jsonPath, ec);
-    if (ec) return;
-    if (hasJson) {
-        std::ifstream f(jsonPath);
-        if (!f.is_open()) return;
-        json arr = json::parse(f, nullptr, /*allow_exceptions=*/false);
-        if (arr.is_discarded() || !arr.is_array()) return;
-        for (const auto& e : arr) {
-            if (!e.is_object()) continue;
-            const std::string name = GetS(e, "name");
-            const float exalts     = GetF(e, "exalts", 0.f);
-            if (name.empty() || exalts <= 0.f) continue;
-            // CRITICAL: key by PriceProvider::ToLower(name) — Lookup probes the
-            // custom map with ToLower(name), so any other key never matches.
-            const std::string key = PriceProvider::ToLower(name);
-            replacement.Custom()[key]      = exalts;
-            replacement.CustomNames()[key] = name;
-            replacement.CustomBase()[key]  = GetS(e, "base");
-        }
-        if (f.bad()) return;
-    } else {
-        const auto legacyPath = dir / "config" / "custom_prices.txt";
-        const bool hasLegacy = fs::exists(legacyPath, ec);
-        if (ec || (hasLegacy && !LoadCustomPricesLegacy(legacyPath, replacement))) return;
+    // A change that could not be written is later than the file: written now, never replaced by it.
+    if (pp.CustomUnsaved() && pp.CustomFile() != StoredFile::Locked) {
+        SaveCustomPrices(dir, pp);
+        return;
     }
-    pp.Custom().swap(replacement.Custom());
-    pp.CustomNames().swap(replacement.CustomNames());
-    pp.CustomBase().swap(replacement.CustomBase());
+    // Read into another provider: a price deleted from the file goes, and a file that cannot be read
+    // changes nothing.
+    PriceProvider replacement;
+    const StoredFile read = ReadCustomPrices(dir, replacement);
+    if (KeepsMemory(pp.CustomFile(), read)) return;
+    if (!IsUnread(read)) {
+        // Prices set while the file could not be read join the ones it holds.
+        if (IsUnread(pp.CustomFile())) {
+            for (const auto& [key, exalts] : pp.Custom()) {
+                replacement.Custom()[key]      = exalts;
+                replacement.CustomNames()[key] = pp.CustomNames()[key];
+                replacement.CustomBase()[key]  = pp.CustomBase()[key];
+            }
+        }
+        pp.Custom().swap(replacement.Custom());
+        pp.CustomNames().swap(replacement.CustomNames());
+        pp.CustomBase().swap(replacement.CustomBase());
+    }
+    pp.SetCustomFile(read);
+    if (pp.CustomUnsaved() && read != StoredFile::Locked) SaveCustomPrices(dir, pp);
 }

@@ -1,30 +1,3 @@
-// Overlay.cpp — FarmCounter in-game HUD overlay (approved hybrid layout).
-//
-// Behavior-preserving port of the old monolith's DrawUI() overlay window
-// (FarmCounter.cpp:840-1048) re-skinned into the hybrid layout:
-//   accent header bar  -> compact stat strip -> inline resource bars -> loot list
-//
-// Preserved verbatim from the old overlay:
-//   - hover-through rect (window vanishes while hovered unless settings open; in game only)
-//   - SetNextWindowBgAlpha / size constraints / NoTitleBar|NoScrollbar|AlwaysAutoResize
-//     (+ NoMove|NoMouseInputs unless settings open; the host lifts both out of the game)
-//   - hideout-collapse path (stats + bars only, no header/loot)
-//   - separate-window Incursion overlay
-//   - the loot-row right-alignment math (old :1006-1019) and ChaosToDisplay (:1059-1063)
-//
-// Since POEFixer 366 both windows are the host's informational windows
-// (PluginInfoWindow.h): the host places them, remembers their places in and out of
-// the game and draws their gear menu (lock, Game overlay mode, reset, close). The old
-// windowPosX/Y and itOverlayX/Y fields only seed the host's store once.
-//
-// New in the hybrid layout: the gold accent header bar, the FcGlyph-iconed stat
-// strip, per-item icons in the loot list, and inline (label + bar) resource rows.
-//
-// Forward contracts honored (Task 11 review):
-//   - elapsed time + Profit/h come from FarmTracker::SessionActiveSec() (never
-//     SessionStart(), which resets on hideout-resume);
-//   - ZoneNames::Display() results are copied into std::string immediately (the
-//     `disp` helper returns by value), never bound to a longer-lived reference.
 #include "Overlay.h"
 #include "Theme.h"
 #include "Formatting.h"
@@ -48,17 +21,15 @@ namespace {
 using FcText::I18n::Tr;
 using FcText::I18n::TrF;
 
-// Mirrors ResourceReaders.cpp's kHivebloodCap (not exported in a shared header).
+// As in ResourceReaders.cpp.
 constexpr int32_t kHivebloodCap = 100000;
 
-// Port of old ChaosToDisplay (FarmCounter.cpp:1055-1059): 0=exalted, 1=divine, 2=chaos.
-inline float ChaosToDisplay(int overlayCurrency, float chaos, float exRate, float divRate) {
-    if (overlayCurrency == 1) return chaos / divRate;  // divine
-    if (overlayCurrency == 2) return chaos;            // chaos
-    return chaos / exRate;                             // exalted (default)
+// A chaos amount in the overlay currency (0=exalted, 1=divine, 2=chaos), "--" while its rate is not known.
+std::string Amount(float chaos, int overlayCurrency, const PriceProvider::Rates& rates, bool showPlus = false) {
+    const float rate = overlayCurrency == 1 ? rates.divine : overlayCurrency == 2 ? 1.f : rates.exalted;
+    return rate > 0.f ? FcText::Num(showPlus ? "%+.2f" : "%.2f", chaos / rate) : std::string("--");
 }
 
-// Port of old HbFormatThousands (FarmCounter.cpp:45-49).
 std::string FormatThousands(int32_t n) {
     std::string s = std::to_string(n);
     for (int i = (int)s.size() - 3; i > 0; i -= 3) s.insert(i, ",");
@@ -70,17 +41,16 @@ inline float IconWidthForLine(const IconTex& tex, float lineH) {
     return (tex.valid && tex.h > 0) ? lineH * (float)tex.w / (float)tex.h : 0.f;
 }
 
-// Font-independent ▲ / ▼ used by the header profit (avoids missing-glyph tofu).
+// Drawn, not written: a font can lack the glyphs.
 void DrawTriangle(ImDrawList* dl, ImVec2 c, float r, bool up, ImU32 col) {
     if (up) dl->AddTriangleFilled(ImVec2(c.x, c.y - r), ImVec2(c.x - r, c.y + r), ImVec2(c.x + r, c.y + r), col);
     else    dl->AddTriangleFilled(ImVec2(c.x, c.y + r), ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y - r), col);
 }
 
 float ExperienceRateColumnWidth() {
-    // Count() emits at most three digits for the rate's compact K/M/B/T form.
-    // XpTracker requires a full second, so a uint32 XP delta cannot need the
-    // scientific fallback. Reserve the widest glyphs, including a death loss,
-    // independently of the current value or number of displayed decimals.
+    // The width of the widest rate, so the map's XP beside it does not move with the value. Count() writes
+    // at most three digits and K/M/B/T; its scientific form cannot come up, because XpTracker divides a
+    // uint32 gain by a full second or more. The loss sign of a death counts, too.
     float digits = 0.f;
     for (char digit = '0'; digit <= '9'; ++digit) {
         const char text[] = {digit, digit, digit, '\0'};
@@ -113,8 +83,7 @@ void DrawExperienceLine(const XpTracker& xp, const MapXpTracker& mapXp) {
     }
 }
 
-// Small colored square ("rarity dot") drawn inline at the cursor, advancing past
-// it via a Dummy (port of old KcDrawRarityDot, FarmCounter.cpp:1214-1222).
+// Small colored square at the cursor, for a rarity without an icon.
 void KcDrawRarityDot(ImVec4 col) {
     float sz  = ImGui::GetTextLineHeight() * 0.75f;
     float pad = (ImGui::GetTextLineHeight() - sz) * 0.5f;
@@ -125,8 +94,6 @@ void KcDrawRarityDot(ImVec4 col) {
     ImGui::Dummy(ImVec2(sz + 3.f, ImGui::GetTextLineHeight()));
 }
 
-// One rarity marker: the radar-atlas monster icon (same sprites the Radar draws
-// for mobs) when the atlas is loaded, else the legacy colored dot.
 void KcDrawRarityMark(const IconTextures* icons, int rarity, ImVec4 dotCol) {
     if (icons) {
         const AtlasIcon& ic = icons->Monster(rarity);
@@ -139,32 +106,29 @@ void KcDrawRarityMark(const IconTextures* icons, int rarity, ImVec4 dotCol) {
     KcDrawRarityDot(dotCol);
 }
 
-// Per-rarity kill counts rendered inline. The caller has already drawn the
-// Kills glyph + SameLine, so this emits only the value: per-rarity radar
-// monster icon (colored-dot fallback) + count for each enabled rarity followed
-// by "(total)", or the bare total when all rarities are off. The kcShow master
-// gate is handled by the caller.
+// The count of each rarity that is switched on, then "(total)"; the bare total when none is drawn.
 void DrawKillCountInline(const IconTextures* icons, const KillCounter& kc, const OverlaySettings& s) {
     const int  total = kc.Total();
-    const bool any   = s.kcShowNormal || s.kcShowMagic || s.kcShowRare || s.kcShowUnique;
+    const bool any   = s.kcShowNormal || s.kcShowMagic || s.kcShowRare || s.kcShowUnique ||
+        (s.kcShowRogue && kc.Rogue() > 0);
     if (!any) { ImGui::Text("%d", total); return; }
-    if (s.kcShowNormal) {                                   // Normal — white
+    if (s.kcShowNormal) {
         KcDrawRarityMark(icons, 0, ImVec4(0.85f, 0.85f, 0.85f, 1.f));
         ImGui::SameLine(0.f, 2.f); ImGui::Text("%d", kc.Normal()); ImGui::SameLine(0.f, 8.f);
     }
-    if (s.kcShowMagic) {                                    // Magic — blue
+    if (s.kcShowMagic) {
         KcDrawRarityMark(icons, 1, ImVec4(0.33f, 0.53f, 1.f, 1.f));
         ImGui::SameLine(0.f, 2.f); ImGui::Text("%d", kc.Magic()); ImGui::SameLine(0.f, 8.f);
     }
-    if (s.kcShowRare) {                                     // Rare — yellow
+    if (s.kcShowRare) {
         KcDrawRarityMark(icons, 2, ImVec4(1.f, 0.87f, 0.2f, 1.f));
         ImGui::SameLine(0.f, 2.f); ImGui::Text("%d", kc.Rare()); ImGui::SameLine(0.f, 8.f);
     }
-    if (s.kcShowUnique) {                                   // Unique — orange
+    if (s.kcShowUnique) {
         KcDrawRarityMark(icons, 3, ImVec4(1.f, 0.5f, 0.1f, 1.f));
         ImGui::SameLine(0.f, 2.f); ImGui::Text("%d", kc.Unique()); ImGui::SameLine(0.f, 8.f);
     }
-    if (s.kcShowRogue && kc.Rogue() > 0) {                  // Rogue Exiles — own icon
+    if (s.kcShowRogue && kc.Rogue() > 0) {
         if (icons) {
             const AtlasIcon& ri = icons->RogueExile();
             if (ri.valid) {
@@ -179,11 +143,10 @@ void DrawKillCountInline(const IconTextures* icons, const KillCounter& kc, const
     ImGui::Text("(%d)", total);
 }
 
-// Draws one loot name cell: optional item icon + signed/coloured name (+ "xN").
 void DrawLootNameCell(const OverlayDeps& d, const LootEntry& e, ImVec4 col, float lineH) {
     bool lost   = e.stackCount < 0;
     int  absStk = std::abs(e.stackCount);
-    IconTex itex = d.icons->Item(e.iconPath);  // cached at scan time; render performs zero price lookups
+    IconTex itex = d.icons->Item(e.iconPath);
     if (itex.valid && itex.h > 0) {
         ImGui::Image(itex.srv, ImVec2(lineH * (float)itex.w / (float)itex.h, lineH));
         ImGui::SameLine(0.f, 4.f);
@@ -194,8 +157,6 @@ void DrawLootNameCell(const OverlayDeps& d, const LootEntry& e, ImVec4 col, floa
     ImGui::PopStyleColor();
 }
 
-// Separate-window Incursion bar (old DrawIncursionBar(separateMode=true), :1474-1520),
-// fed from ResourceReaders instead of a direct memory read.
 void DrawSeparateIncursionBar(const ResourceReaders::ItState& it) {
     const float barH = 6.f;
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -219,8 +180,7 @@ void DrawSeparateIncursionBar(const ResourceReaders::ItState& it) {
     }
 }
 
-// Separate floating Incursion overlay window (old DrawIncursionTokensOverlay, :1522-1546).
-// Its Close (gear menu) turns "Show as separate window" off: the beacons go back
+// The beacons' own window. Its Close (gear menu) turns "Show as separate window" off: the beacons go back
 // into the counter window.
 void DrawSeparateIncursionOverlay(const OverlayDeps& d) {
     const OverlaySettings& s = *d.settings;
@@ -228,12 +188,12 @@ void DrawSeparateIncursionOverlay(const OverlayDeps& d) {
 
     PluginSDK::InfoWindowOptions o;
     o.id = "incursion";
-    o.title = nullptr;   // title-less: the gear sits in the top-right corner on hover
+    o.title = nullptr;   // without a title the gear shows in the top-right corner on hover
     o.flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
               ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_AlwaysAutoResize |
               ImGuiWindowFlags_NoBackground;
     o.defaultPos = ImVec2(60.f, 20.f);   // just above the counter window's default place
-    o.legacyPos = ImVec2(s.itOverlayX, s.itOverlayY);   // -1 = never placed
+    o.legacyPos = ImVec2(s.itOverlayX, s.itOverlayY);
 
     ImGui::SetNextWindowSize(ImVec2(230, 0), ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(0.f);
@@ -246,47 +206,79 @@ void DrawSeparateIncursionOverlay(const OverlayDeps& d) {
     ImGui::PopStyleVar(2);
 }
 
+// The loot list: names on the left, values with their currency's icon on the right.
+void DrawLootTable(const OverlayDeps& d, const std::vector<const LootEntry*>& rows, float lineH) {
+    const int curIdx = d.settings->overlayCurrency;
+    const IconTex& currency = d.icons->Currency(curIdx);
+    const float iconW = IconWidthForLine(currency, lineH);
+    const float gap   = iconW > 0.f ? 3.f : 0.f;
+    // The value column is as wide as its widest value at the current font size. Measured afresh every
+    // frame: a column left to fit itself would never get narrower again under the right alignment.
+    struct Value { std::string text; float width = 0.f; };
+    std::vector<Value> values(rows.size());
+    float valueW = 0.f;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const LootEntry& e = *rows[i];
+        if (!(e.chaosEach > 0.f) || !std::isfinite(e.chaosEach)) continue;
+        values[i].text  = Amount(e.chaosEach * (float)e.stackCount, curIdx, d.rates);
+        values[i].width = ImGui::CalcTextSize(values[i].text.c_str()).x + gap + iconW;
+        valueW = (std::max)(valueW, values[i].width);
+    }
+    const float columnW = (std::max)(std::ceil(valueW), ImGui::GetFontSize() * 4.f);
+
+    ImGuiTableFlags tfl = ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoBordersInBody;
+    if (!ImGui::BeginTable("##loot", 2, tfl)) return;
+    ImGui::TableSetupColumn("##name",  ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableSetupColumn("##price", ImGuiTableColumnFlags_WidthFixed, columnW);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const LootEntry& e = *rows[i];
+        const ImVec4 col = e.stackCount < 0 ? FcTheme::kLoss : FcTheme::kGain;
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        DrawLootNameCell(d, e, col, lineH);
+
+        ImGui::TableNextColumn();
+        const Value& value = values[i];
+        if (value.text.empty()) continue;
+        const float avail = ImGui::GetContentRegionAvail().x;
+        if (avail > value.width) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - value.width);
+        ImGui::PushStyleColor(ImGuiCol_Text, col);
+        ImGui::TextUnformatted(value.text.c_str());
+        ImGui::PopStyleColor();
+        if (iconW > 0.f) { ImGui::SameLine(0.f, gap); ImGui::Image(currency.srv, ImVec2(iconW, lineH)); }
+    }
+    ImGui::EndTable();
+}
+
 } // namespace
 
 void RenderOverlay(const OverlayDeps& d) {
-    if (!d.tracker || !d.prices || !d.icons || !d.kills || !d.resources || !d.settings || !d.overlay)
+    if (!d.tracker || !d.icons || !d.kills || !d.resources || !d.settings || !d.overlay)
         return;
 
     const OverlaySettings& s = *d.settings;
     FarmTracker& tr = *d.tracker;
 
-    // Settings-open handshake: capture, then reset the shell's persistent flag
-    // (mirrors old "bool settingsOpen = m_SettingsOpen; m_SettingsOpen = false;").
     const bool settingsOpen = d.settingsOpenThisFrame;
     if (d.outSettingsConsumed) *d.outSettingsConsumed = false;
 
-    // Currency rates + display conversion (clamped >= 1 by PriceProvider).
-    const int   curIdx = s.overlayCurrency;
-    const float exRate = d.prices->ExaltedInChaos();
-    const float divRate = d.prices->DivineInChaos();
-    auto toDisp = [&](float chaos) { return ChaosToDisplay(curIdx, chaos, exRate, divRate); };
-    // Returns by VALUE so the ZoneNames::Display() reference is consumed immediately.
+    const int curIdx = s.overlayCurrency;
+    // By value: a reference from ZoneNames::Display lives only until the names change.
     auto disp = [&](const std::string& raw) -> std::string {
         return d.zones ? d.zones->Display(raw) : raw;
     };
 
-    // Current-map profit (sum of the live loot diff), old :821-833.
     float totalChaos = 0.f;
     for (const auto& e : tr.Loot()) totalChaos += e.chaosEach * (float)e.stackCount;
-    const float totalDisplay = toDisp(totalChaos);
 
-    // Separate Incursion overlay is drawn first (old order, :844).
     DrawSeparateIncursionOverlay(d);
 
-    // Settings -> "Show the counter window" (its gear menu's Close clears it).
     if (!s.showWindow) return;
 
-    // Hover-through: while the cursor is over last frame's window rect (and
-    // settings are closed) skip the main window entirely so clicks pass to the
-    // game. In game only: out of the game (gear -> Game overlay mode off) the
-    // window is on the desktop and the rect and the mouse are game pixels; this
-    // runs before the window, so it reads last frame's mode. Single overlay
-    // instance => function-local statics are fine.
+    // In the game the window gives way to the mouse: it is not drawn while the cursor is over its place,
+    // unless the settings are open. Judged before the window begins, so by the last frame's place and mode.
+    // Detached (gear -> Game overlay mode off) it stands on the desktop, where the mouse of this ImGui
+    // context, in game pixels, says nothing about it.
     static ImVec4 s_overlayRect = ImVec4(0, 0, 0, 0);
     static bool s_detached = false;
     ImVec2 mouse = ImGui::GetIO().MousePos;
@@ -301,10 +293,10 @@ void RenderOverlay(const OverlayDeps& d) {
 
     PluginSDK::InfoWindowOptions o;
     o.id = "main";
-    o.title = nullptr;   // title-less: the gear sits in the top-right corner on hover
+    o.title = nullptr;
     o.flags = wf;
-    o.defaultPos = ImVec2(60.f, 60.f);   // where ImGui placed it before it was ever moved
-    o.legacyPos = ImVec2(s.windowPosX, s.windowPosY);   // -1 = never placed
+    o.defaultPos = ImVec2(60.f, 60.f);
+    o.legacyPos = ImVec2(s.windowPosX, s.windowPosY);
 
     ImGui::SetNextWindowBgAlpha(s.windowAlpha);
     ImGui::SetNextWindowSizeConstraints(ImVec2(320, 40), ImVec2(600, 2000));
@@ -313,7 +305,6 @@ void RenderOverlay(const OverlayDeps& d) {
     if (window.Began()) s_detached = window.Detached();
     if (!window) return;
 
-    // Save the in-game window rect for next frame's hover test.
     if (!window.Detached()) {
         ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
         s_overlayRect = ImVec4(wp.x, wp.y, wp.x + ws.x, wp.y + ws.y);
@@ -328,7 +319,7 @@ void RenderOverlay(const OverlayDeps& d) {
     ImDrawList* dl        = ImGui::GetWindowDrawList();
     const ImVec4 white(1, 1, 1, 1);
 
-    // ── Accent header bar (map · timer · profit) — skipped in hideout ──────────
+    // Header: map, timer, profit.
     if (!inHideout) {
         bool inSub = !tr.MapZoneName().empty() && tr.CurrentZone() != tr.MapZoneName();
         std::string zoneDisp =
@@ -336,14 +327,14 @@ void RenderOverlay(const OverlayDeps& d) {
                   : (tr.MapZoneName().empty() ? disp(tr.CurrentZone()) : disp(tr.MapZoneName()));
         if (zoneDisp.empty()) zoneDisp = Tr("overlay_unknown_zone");
 
-        const int mapSec = tr.CurrentMapSec();   // pause-honest (Esc menu excluded)
+        // The whole run, as the profit beside it and its record in Statistics (Esc menu excluded).
+        const int runSec = tr.CurrentRunSec();
 
         const float padX = 6.f, padY = 3.f;
         ImVec2 winPos  = ImGui::GetWindowPos();
         float  winW    = ImGui::GetWindowSize().x;
         ImVec2 p0      = ImVec2(winPos.x, winPos.y);
         float  rectH   = lineH + padY * 2.f;
-        // Filled accent rect — full window width, flush to top edge, no rounding on top corners.
         ImU32 fill = ImGui::ColorConvertFloat4ToU32(
             ImVec4(FcTheme::kAccent.x, FcTheme::kAccent.y, FcTheme::kAccent.z, 0.18f));
         float winRounding = ImGui::GetStyle().WindowRounding + 3.f;
@@ -357,7 +348,7 @@ void RenderOverlay(const OverlayDeps& d) {
 
         if (inMap) {
             ImGui::SameLine(0.f, 6.f);
-            ImGui::TextColored(FcTheme::kDim, "(%s)", FcFormat::Duration(mapSec, true).c_str());
+            ImGui::TextColored(FcTheme::kDim, "(%s)", FcFormat::Duration(runSec, true).c_str());
             if (!baseReady) {
                 ImGui::SameLine(0.f, 8.f);
                 ImGui::TextColored(FcTheme::kAccent, "%s", Tr("overlay_scanning"));
@@ -371,27 +362,21 @@ void RenderOverlay(const OverlayDeps& d) {
                              ImGui::ColorConvertFloat4ToU32(pc));
                 ImGui::Dummy(ImVec2(triR * 2.f + 2.f, lineH));
                 ImGui::SameLine(0.f, 3.f);
-                char tb[32]; snprintf(tb, sizeof(tb), "%s%.2f", gain ? "+" : "", totalDisplay);
-                ImGui::TextColored(pc, "%s", tb);
+                ImGui::TextColored(pc, "%s", Amount(totalChaos, curIdx, d.rates, true).c_str());
                 const IconTex& ci = d.icons->Currency(curIdx);
                 float iw = IconWidthForLine(ci, lineH);
                 if (iw > 0.f) { ImGui::SameLine(0.f, 3.f); ImGui::Image(ci.srv, ImVec2(iw, lineH)); }
             }
         }
-        // Advance below the accent rect into the content region.
         ImVec2 contentStart = ImGui::GetWindowPos();
         float  wp           = ImGui::GetStyle().WindowPadding.x;
         ImGui::SetCursorScreenPos(ImVec2(contentStart.x + wp, p0.y + rectH + 6.f));
     }
 
-    // ── Compact stat strip (session · profit/h · kills · maps) ─────────────────
+    // Session time, profit per hour, maps of the session, all recorded runs of this map; the kills below.
     {
-        const int sess = tr.SessionActiveSec();   // contract #1: never SessionStart()
-        int sessionMaps = 0;
-        float sessionChaos = 0.f;
-        for (const auto& r : tr.Runs())
-            if (!r.archived) { sessionMaps++; sessionChaos += r.totalChaos; }
-        const float pph = sess > 0 ? toDisp(sessionChaos) / (sess / 3600.f) : 0.f;
+        const int sess = tr.SessionActiveSec();
+        const double pph = sess > 0 ? d.session.value / (sess / 3600.0) : 0.0;
 
         ImGui::TextColored(FcTheme::kDim, "%s", FcGlyph::Session);
         ImGui::SameLine(0.f, 4.f);
@@ -399,12 +384,11 @@ void RenderOverlay(const OverlayDeps& d) {
 
         if (s.showProfitPerHour) {
             ImGui::SameLine(0.f, 8.f); ImGui::TextDisabled("|"); ImGui::SameLine(0.f, 8.f);
-            bool gain = pph >= 0.f;
+            bool gain = pph >= 0.0;
             ImVec4 pc = gain ? FcTheme::kGain : FcTheme::kLoss;
             ImGui::TextColored(pc, "%s", FcGlyph::Profit);
             ImGui::SameLine(0.f, 4.f);
-            char pb[32]; snprintf(pb, sizeof(pb), "%.1f", pph);
-            ImGui::TextColored(pc, "%s", pb);
+            ImGui::TextColored(pc, "%s", d.session.rated ? FcText::Num("%.1f", pph).c_str() : "--");
             const IconTex& ci = d.icons->Currency(curIdx);
             float iw = IconWidthForLine(ci, lineH);
             if (iw > 0.f) { ImGui::SameLine(0.f, 2.f); ImGui::Image(ci.srv, ImVec2(iw, lineH)); }
@@ -414,7 +398,7 @@ void RenderOverlay(const OverlayDeps& d) {
         ImGui::SameLine(0.f, 8.f); ImGui::TextDisabled("|"); ImGui::SameLine(0.f, 8.f);
         ImGui::TextColored(FcTheme::kDim, "%s", FcGlyph::Map);
         ImGui::SameLine(0.f, 4.f);
-        ImGui::Text("%d", sessionMaps);
+        ImGui::Text("%zu", d.session.runs);
         if (inMap && d.currentMapCategory && !d.currentMapCategory->empty()) {
             ImGui::SameLine(0.f, 8.f); ImGui::TextDisabled("|"); ImGui::SameLine(0.f, 8.f);
             ImGui::BeginGroup();
@@ -428,7 +412,6 @@ void RenderOverlay(const OverlayDeps& d) {
             }
         }
 
-        // Kills on a separate line.
         if (s.kcShow) {
             ImGui::Separator();
             ImGui::TextColored(FcTheme::kDim, "%s", FcGlyph::Kills);
@@ -445,7 +428,7 @@ void RenderOverlay(const OverlayDeps& d) {
         DrawExperienceLine(tr.Experience(), tr.MapExperience());
     }
 
-    // ── Inline resource rows (Gold / Hiveblood / Atziri beacons) ───────────────
+    // Gold, beacons, Hiveblood. A gold or Hiveblood total that was not read this time is drawn dimmed.
     bool barsDrawn = false;
     {
         ResourceReaders::HbState hb = d.resources->Hiveblood();
@@ -463,8 +446,6 @@ void RenderOverlay(const OverlayDeps& d) {
             const float barH = lineH * 0.55f;
 
             if (gdOk) {
-                // Text-only row (gold has no cap, so no progress bar): coin glyph,
-                // account total, "(+N)" picked up this map. Dimmed on a stale read.
                 const ImVec4 col = ImVec4(FcTheme::kGold.x, FcTheme::kGold.y,
                                           FcTheme::kGold.z, gd.cached ? 0.65f : 1.f);
                 ImGui::TextColored(col, "%s", FcGlyph::Gold);
@@ -503,9 +484,6 @@ void RenderOverlay(const OverlayDeps& d) {
             if (hbOk) {
                 int gain = (inMap && tr.HbHasBaseline() && hb.total > tr.HbBaseline())
                     ? (hb.total - tr.HbBaseline()) : 0;
-                // Near-cap flash (old :1345-1352): at/over the warn threshold, blink the
-                // bar+label between full and dim alpha on a warm-red color; otherwise the
-                // normal purple (Hiveblood accent) with the existing cached-read dim.
                 const bool warn    = s.hbWarnNearCap && hb.total >= s.hbWarnThreshold;
                 const bool flashOn = warn && std::fmod(ImGui::GetTime(), 1.0) < 0.5;
                 ImVec4 col = warn
@@ -533,10 +511,8 @@ void RenderOverlay(const OverlayDeps& d) {
         }
     }
 
-    // Hideout collapse: stats + bars only, no header/loot (old :918-923).
     if (inHideout) return;
 
-    // ── Loot list (only in map, baseline ready, items enabled; old :963-1041) ──
     if (inMap && baseReady && s.showItems) {
         const auto visible = SelectLootRows(tr.Loot(), s.showUnpriced, s.visibleItemRows);
 
@@ -545,41 +521,7 @@ void RenderOverlay(const OverlayDeps& d) {
         if (visible.rows.empty()) {
             ImGui::TextDisabled("%s", Tr("overlay_no_changes"));
         } else {
-            ImGuiTableFlags tfl = ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoBordersInBody;
-            if (ImGui::BeginTable("##loot", 2, tfl)) {
-                ImGui::TableSetupColumn("##name",  ImGuiTableColumnFlags_WidthStretch);
-                ImGui::TableSetupColumn("##price", ImGuiTableColumnFlags_WidthFixed, 80.f);
-
-                for (const auto* e : visible.rows) {
-                    bool lost   = e->stackCount < 0;
-                    int  absStk = std::abs(e->stackCount);
-                    ImVec4 col  = lost ? FcTheme::kLoss : FcTheme::kGain;
-                    float val   = toDisp(e->chaosEach * absStk);
-                    if (lost) val = -val;
-
-                    ImGui::TableNextRow();
-                    ImGui::TableNextColumn();
-                    DrawLootNameCell(d, *e, col, lineH);
-
-                    // Price column: right-aligned value + currency icon (old :1002-1015).
-                    ImGui::TableNextColumn();
-                    if (e->chaosEach > 0.f && std::isfinite(e->chaosEach)) {
-                        const IconTex& ci = d.icons->Currency(curIdx);
-                        float iconW = IconWidthForLine(ci, lineH);
-                        float gap   = iconW > 0.f ? 3.f : 0.f;
-                        char pb[32]; snprintf(pb, sizeof(pb), "%.2f", val);
-                        float pw    = ImGui::CalcTextSize(pb).x + gap + iconW;
-                        float avail = ImGui::GetContentRegionAvail().x;
-                        if (avail > pw) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - pw);
-                        ImGui::PushStyleColor(ImGuiCol_Text, col);
-                        ImGui::TextUnformatted(pb);
-                        ImGui::PopStyleColor();
-                        if (iconW > 0.f) { ImGui::SameLine(0.f, gap); ImGui::Image(ci.srv, ImVec2(iconW, lineH)); }
-                    }
-                }
-
-                ImGui::EndTable();
-            }
+            DrawLootTable(d, visible.rows, lineH);
             if (visible.hidden > 0)
                 ImGui::TextDisabled("%s", TrF("overlay_more_items", { { "count", std::to_string(visible.hidden) } }).c_str());
         }

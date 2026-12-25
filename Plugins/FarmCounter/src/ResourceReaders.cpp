@@ -1,32 +1,39 @@
 #include "ResourceReaders.h"
+#include <algorithm>
 #include <cctype>
 
 using Clock = std::chrono::steady_clock;
 
-// Defensive cap mirrored by the overlay (Overlay.cpp kHivebloodCap).
+// The most Hiveblood the game lets one hold: more is a misread. Also in Overlay.cpp and Settings.cpp.
 static constexpr int32_t kHivebloodCap = 100000;
 
-// Temple-entry capacity. The explicit marker identifies this resource;
-// unrelated ring counters also display bare "N/60" strings.
+// Only the marker identifies the beacons: ring counters show a bare "N/60", too.
 static constexpr int kBeaconCap = 60;
 static constexpr char kBeaconMarker[] = "<<incursion_temple_tokens>>";
-// Counter strings are short; anything longer is chat/log text.
 static constexpr size_t kBeaconMaxTextLen = 48;
 
-// The live beacon follows more than 9000 nodes when large hidden UI collections
-// are loaded. The larger total bound must not increase a frame's read budget:
-// the sweep remains AMORTIZED at kBeaconNodesPerTick per ~150ms tick.
+// The counter can stand behind more than 9000 nodes, when large hidden UI collections are loaded. The
+// bound of a whole search is therefore high; a frame's cost is bounded by kBeaconNodesPerTick alone.
 static constexpr int kBeaconBfsMaxDepth   = 12;
 static constexpr int kBeaconBfsMaxNodes   = 32768;
 static constexpr int kBeaconNodesPerTick  = 300;
-static constexpr int kBeaconSearchRetryMs = 3000;
+// Most maps never show the counter, and every node is a few reads of the game on the render thread:
+// after a sweep without a hit the next one waits 3, 6, 12 and then 15 s. No longer: the gain is
+// measured from the first reading, so a counter found late loses what was gained before.
+static constexpr std::chrono::milliseconds kBeaconRestFirst{3000}, kBeaconRestMost{15000};
 
-void ResourceReaders::Tick(const PluginSDK::Context* ctx, bool allowBeaconSearch) {
+void ResourceReaders::Tick(const PluginSDK::Context* ctx, bool allowBeaconSearch, uint64_t areaCounter) {
     if (!ctx) return;
     auto now = Clock::now();
-    if (m_primed && (now - m_lastTick) < std::chrono::milliseconds(150)) return; // <= ~6 Hz
+    if (m_primed && (now - m_lastTick) < std::chrono::milliseconds(150)) return;
     m_lastTick = now; m_primed = true;
 
+    if (areaCounter != m_areaCounter) {   // another area, another UI tree
+        m_areaCounter = areaCounter;
+        ResetSearch();
+        m_nextBeaconSearch = {};
+        m_beaconRest = {};
+    }
     ReadHiveblood(ctx);
     ReadGold(ctx);
     ReadBeacons(ctx, allowBeaconSearch);
@@ -36,29 +43,24 @@ void ResourceReaders::ReadHiveblood(const PluginSDK::Context* c) {
     int32_t hb = 0;
     const bool ok = c->Game.GetHiveblood(hb) && hb > 0 && hb <= kHivebloodCap;
     if (ok)                  { m_hb.ok = true; m_hb.total = hb; m_hb.cached = false; }
-    else if (m_hb.total > 0) { m_hb.ok = true; m_hb.cached = true; } // keep last-seen, flag stale
+    else if (m_hb.total > 0) { m_hb.ok = true; m_hb.cached = true; }
     else                     { m_hb.ok = false; }
 }
 
 void ResourceReaders::ReadGold(const PluginSDK::Context* c) {
-    // Host-side ServerData read (offsets maintained centrally). GetGold returns
-    // 0 when the value is unavailable — a genuinely-zero balance therefore shows
-    // as the last-seen value until the first positive read, same tradeoff as
-    // Hiveblood's cached fallback.
+    // The host answers 0 also when it cannot read the value, so an empty purse shows as the last total
+    // seen. The same holds for Hiveblood.
     const int g = c->Game.GetGold();
     if (g > 0)               { m_gd.ok = true; m_gd.total = g; m_gd.cached = false; }
-    else if (m_gd.total > 0) { m_gd.ok = true; m_gd.cached = true; } // keep last-seen, flag stale
+    else if (m_gd.total > 0) { m_gd.ok = true; m_gd.cached = true; }
     else                     { m_gd.ok = false; }
 }
-
-// ── Atziri beacon counter ────────────────────────────────────────────────────
 
 bool ResourceReaders::ParseBeaconText(const std::string& text,
                                       int& cur, int& maxv) {
     if (text.empty() || text.size() > kBeaconMaxTextLen) return false;
 
-    // Parses "N/M" starting at `pos` (leading spaces ok). The match must consume
-    // the REST of the string (trailing spaces ok) and M must equal kBeaconCap.
+    // "N/M" from `pos` to the end of the text, spaces around it allowed; M has to be kBeaconCap.
     auto parseAnchored = [&](size_t pos) -> bool {
         while (pos < text.size() && text[pos] == ' ') pos++;
         if (pos >= text.size() || !std::isdigit((unsigned char)text[pos])) return false;
@@ -76,7 +78,7 @@ bool ResourceReaders::ParseBeaconText(const std::string& text,
             if (mm > 1000000) return false;
         }
         while (pos < text.size() && text[pos] == ' ') pos++;
-        if (pos != text.size()) return false;          // must end the string
+        if (pos != text.size()) return false;
         if (mm != kBeaconCap || cc < 0 || cc > mm) return false;
         cur = (int)cc; maxv = (int)mm;
         return true;
@@ -87,34 +89,32 @@ bool ResourceReaders::ParseBeaconText(const std::string& text,
     return parseAnchored(markerLength);
 }
 
-bool ResourceReaders::ProbeElement(const PluginSDK::Context* c, uintptr_t el,
-                                   int& cur, int& maxv, int& probe) const {
-    // The semantic service follows the host's admitted memory profile. Bundled
-    // plugins carry no game-build fallback or public offset table.
-    probe = 0;
-    return ParseBeaconText(c->Ui.GetText(el), cur, maxv);
-}
-
 void ResourceReaders::ResetSearch() {
     m_bfsQueue.clear();
     m_bfsVisited  = 0;
     m_bfsActive   = false;
 }
 
-void ResourceReaders::ReadBeacons(const PluginSDK::Context* c, bool allowSearch) {
-    int cur = 0, mx = 0, probe = 0;
+void ResourceReaders::FoundNothing(Clock::time_point now) {
+    ResetSearch();
+    m_beaconRest = std::clamp(2 * m_beaconRest, kBeaconRestFirst, kBeaconRestMost);
+    m_nextBeaconSearch = now + m_beaconRest;
+}
 
-    // Fast path: the cached element still parses through its remembered slot.
+void ResourceReaders::ReadBeacons(const PluginSDK::Context* c, bool allowSearch) {
+    int cur = 0, mx = 0;
+
     if (m_itElement) {
-        if (ProbeElement(c, m_itElement, cur, mx, probe)) {
-            m_itProbe = probe;
+        if (ParseBeaconText(c->Ui.GetText(m_itElement), cur, mx)) {
             m_it.ok = true; m_it.cur = cur; m_it.max = mx;
             return;
         }
-        m_itElement = 0;  // area change / patch re-created the subtree — re-find
+        m_itElement = 0;  // the game built that part of its UI anew: searched again at once
+        m_nextBeaconSearch = {};
+        m_beaconRest = {};
     }
 
-    if (!allowSearch) {   // town/hideout: never pay for tree sweeps
+    if (!allowSearch) {
         m_it.ok = false;
         ResetSearch();
         return;
@@ -122,9 +122,7 @@ void ResourceReaders::ReadBeacons(const PluginSDK::Context* c, bool allowSearch)
 
     auto now = Clock::now();
     if (!m_bfsActive) {
-        // Between sweeps: wait out the retry interval, then start a new sweep.
-        if (m_searchPrimed &&
-            (now - m_lastBeaconSearch) < std::chrono::milliseconds(kBeaconSearchRetryMs)) {
+        if (now < m_nextBeaconSearch) {
             m_it.ok = false;
             return;
         }
@@ -134,19 +132,16 @@ void ResourceReaders::ReadBeacons(const PluginSDK::Context* c, bool allowSearch)
         ResetSearch();
         m_bfsQueue.emplace_back(root, 0);
         m_bfsActive = true;
-        m_lastBeaconSearch = now;
-        m_searchPrimed = true;
     }
 
-    // Amortized sweep slice.
     int budget = kBeaconNodesPerTick;
     while (!m_bfsQueue.empty() && m_bfsVisited < kBeaconBfsMaxNodes && budget-- > 0) {
         auto [el, depth] = m_bfsQueue.front();
         m_bfsQueue.pop_front();
         m_bfsVisited++;
 
-        if (ProbeElement(c, el, cur, mx, probe)) {
-            m_itElement = el; m_itProbe = probe;
+        if (ParseBeaconText(c->Ui.GetText(el), cur, mx)) {
+            m_itElement = el;
             m_it.ok = true; m_it.cur = cur; m_it.max = mx;
             ResetSearch();
             return;
@@ -157,11 +152,6 @@ void ResourceReaders::ReadBeacons(const PluginSDK::Context* c, bool allowSearch)
                 if (child) m_bfsQueue.emplace_back(child, depth + 1);
     }
 
-    if (m_bfsQueue.empty() || m_bfsVisited >= kBeaconBfsMaxNodes) {
-        m_it.ok = false;
-        ResetSearch();                              // next sweep after the retry interval
-        return;
-    }
-
-    m_it.ok = false;                                // sweep still in progress
+    m_it.ok = false;
+    if (m_bfsQueue.empty() || m_bfsVisited >= kBeaconBfsMaxNodes) FoundNothing(now);
 }

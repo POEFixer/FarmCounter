@@ -1,17 +1,6 @@
-// Settings.cpp — FarmCounter settings tab bar.
-//
-// Tabs: Settings · Custom Prices · Statistics · Zones · Hiveblood · Atziri ·
-// Kills. Pure render: READS the model/services and WRITES through the
-// (non-const) OverlaySettings / PriceProvider / ZoneNames it is handed,
-// persisting each change immediately via the Persistence free functions /
-// ZoneNames::Save(). Statistics mutations (delete run/session, new session)
-// delegate to FarmTracker, which owns the SQLite store.
-//
-// Destructive actions use INLINE two-step confirm buttons, never popups/modals
-// (modals freeze when the host runs in overlay mode).
-//
-// Texts follow the program language (Text.h): every widget whose label is its
-// ImGui id takes I18n::TrId, so its id stays the key's in every language.
+// A changed setting is saved by the shell once the change is complete (SettingsChanged), a custom price and
+// a zone name at once. A question is asked in the tab itself, never in a popup or a modal: those freeze
+// while the host runs in overlay mode. Texts: Text.h.
 #include "Settings.h"
 #include "StatisticsView.h"
 #include "ZonesView.h"
@@ -47,13 +36,11 @@ std::string FormatThousands(long long n) {
     return s;
 }
 
-// Builds an icon-prefixed tab label ("<glyph>  <text>###<key>"). The glyph bytes are
-// pure ASCII escapes (see Theme.h); the ###key keeps the tab's id in every language.
+// "<glyph>  <text>###<key>": the tab keeps its id in every language.
 std::string TabLabel(const char* glyph, const char* key) {
     return std::string(glyph) + "  " + TrId(key);
 }
 
-// Red SmallButton styling for destructive actions.
 struct DangerButtonColors {
     DangerButtonColors() {
         ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(.6f, .15f, .15f, 1.f));
@@ -73,6 +60,12 @@ void Note(const char* text) {
     ImGui::PopTextWrapPos();
 }
 
+void WarnNote(const char* text) {
+    ImGui::PushStyleColor(ImGuiCol_Text, FcTheme::kLoss);
+    ImGui::TextWrapped("%s", text);
+    ImGui::PopStyleColor();
+}
+
 // Width of a slider whose label sits on its right: `wantEm` wide, narrower when the
 // translated label would run past the edge, never below six em.
 float WidthBesideLabel(float wantEm, const char* label) {
@@ -82,23 +75,23 @@ float WidthBesideLabel(float wantEm, const char* label) {
     return std::clamp(room, em * 6.f, em * wantEm);
 }
 
-// ── Tabs ──────────────────────────────────────────────────────────────────────
+// Says that a file of the plugin could not be read, and what becomes of it.
+void UnreadFileNote(const char* file, StoredFile state) {
+    if (state == StoredFile::Locked) WarnNote(TrF("file_locked", { { "file", file } }).c_str());
+    else if (state == StoredFile::Damaged) WarnNote(TrF("file_damaged", { { "file", file } }).c_str());
+}
 
 void DrawSettingsTab(const SettingsDeps& d) {
     OverlaySettings& s = *d.settings;
-    auto save = [&] { SaveSettings(d.dir, s); };
+    auto save = [&] { d.SettingsChanged(); };
 
     ImGui::SeparatorText(Tr("settings_section_overlay"));
-    if (ImGui::Checkbox(TrId("settings_enable_overlay"), &s.wantsOverlay)) save();
     if (PluginUi::Check(Tr("settings_show_window"), "showWindow", &s.showWindow,
                         Tr("settings_show_window_tip")))
         save();
     if (ImGui::Checkbox(TrId("settings_show_item_list"), &s.showItems)) save();
     ImGui::SetNextItemWidth(WidthBesideLabel(12.f, Tr("settings_visible_item_rows")));
-    if (ImGui::SliderInt(TrId("settings_visible_item_rows"), &s.visibleItemRows, 1, 50, "%d", ImGuiSliderFlags_AlwaysClamp)) {
-        s.visibleItemRows = std::clamp(s.visibleItemRows, 1, 50);
-        save();
-    }
+    if (ImGui::SliderInt(TrId("settings_visible_item_rows"), &s.visibleItemRows, 1, 50, "%d", ImGuiSliderFlags_AlwaysClamp)) save();
     PluginUi::Tip(Tr("settings_visible_item_rows_tip"));
     if (ImGui::Checkbox(TrId("settings_show_unpriced"), &s.showUnpriced)) save();
     if (ImGui::Checkbox(TrId("settings_show_profit_per_hour"), &s.showProfitPerHour)) save();
@@ -113,7 +106,7 @@ void DrawSettingsTab(const SettingsDeps& d) {
     PluginUi::Tip(Tr("settings_xp_note_tip"));
     const auto& xp = d.tracker->Experience();
     if (xp.HasSample()) {
-        // "Level 91  |  +1.23M XP  |  45K XP/h  |  1h 05m": the separators are layout (code).
+        // "Level 91  |  +1.23M XP  |  45K XP/h  |  1h 05m"
         std::string line = TrF("settings_xp_level", { { "level", std::to_string(static_cast<unsigned>(xp.Level())) } });
         line += "  |  " + TrF("settings_xp_gained", { { "xp", FcFormat::Count(static_cast<double>(xp.GainedXp()), true) } });
         line += "  |  " + TrF("settings_xp_rate", { { "rate", FcFormat::Count(xp.XpPerHour()) } });
@@ -133,21 +126,19 @@ void DrawSettingsTab(const SettingsDeps& d) {
                                     Tr(FcText::kCurrencyKeys[2]) };
     ImGui::SetNextItemWidth(FcText::ComboWidthFor(ImGui::GetFontSize() * 8.f, currencyTexts, 3));
     if (FcText::KeyCombo("##OvCur", s.overlayCurrency, FcText::kCurrencyKeys, 3)) save();
-    if (ImGui::SliderFloat(TrId("settings_opacity"), &s.windowAlpha, 0.1f, 1.0f, "%.1f")) save();
+    if (ImGui::SliderFloat(TrId("settings_opacity"), &s.windowAlpha, 0.1f, 1.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp)) save();
 
-    // Read-only readout of the core price service (the core app owns the league
-    // and refresh schedule — Configuration -> Settings in POEFixer).
+    // Only shown: the league and the refresh are the host's (Configuration -> Settings in POEFixer).
     ImGui::SeparatorText(Tr("settings_section_prices"));
     {
         const PluginSDK::PriceStatus st = d.prices->Status();
         if (st.loaded) {
             Show(TrF("settings_price_db", { { "count", std::to_string(st.totalItems) } }));
-            const float divInChaos = d.prices->DivineInChaos();
-            const float exInChaos  = d.prices->ExaltedInChaos();
-            if (divInChaos > 1.f && exInChaos > 1.f) {
-                Show(TrF("settings_rate_divine", { { "chaos", Num("%.1f", divInChaos) } }));
+            const PriceProvider::Rates rates = d.prices->CurrentRates();
+            if (rates.divine > 0.f && rates.exalted > 0.f) {   // significant digits: an exalted is worth 0.08 chaos or less
+                Show(TrF("settings_rate_divine", { { "chaos", Num("%.3g", rates.divine) } }));
                 Gap();
-                Show(TrF("settings_rate_exalted", { { "chaos", Num("%.1f", exInChaos) } }));
+                Show(TrF("settings_rate_exalted", { { "chaos", Num("%.3g", rates.exalted) } }));
             }
             if (st.catsFailed > 0)
                 ImGui::TextColored(ImVec4(1.f, .8f, .2f, 1.f), "%s",
@@ -163,22 +154,27 @@ void DrawSettingsTab(const SettingsDeps& d) {
 
 void DrawCustomPricesTab(const SettingsDeps& d) {
     PriceProvider& pp = *d.prices;
+    d.tracker->WantBackpack();   // outside a map it is read only for this tab
     const auto& snap = d.tracker->LastSnapshot();
-    const float exRate = pp.ExaltedInChaos();   // clamped >= 1 by PriceProvider
 
-    // Transient edit state (single settings window => function-local statics).
+    // The price being edited. Static: there is one settings window.
     static std::string s_editName, s_editBase;
     static char        s_editBuf[64] = "0.0";
     static bool        s_editMode    = false;
 
-    // ── Unpriced items in inventory ────────────────────────────────────────────
+    UnreadFileNote("custom_prices.json", pp.CustomFile());
+
     ImGui::SeparatorText(Tr("prices_section_unpriced"));
     // As the last backpack read priced the items (by the item itself, custom prices included):
     // never asked again by the shown name, which would list an item priced by what it is (and
-    // invite a custom price on its localized name that overrides the market price).
-    const std::vector<std::string> unpriced = UnpricedNames(snap);
+    // invite a custom price on its localized name that overrides the market price). A price set
+    // since that read counts at once.
+    std::vector<std::string> unpriced = UnpricedNames(snap);
+    std::erase_if(unpriced, [&](const std::string& name) { return pp.Custom().contains(PriceProvider::ToLower(name)); });
 
-    if (unpriced.empty()) {
+    if (!d.tracker->HasSnapshot()) {
+        Note(Tr("prices_backpack_unread"));
+    } else if (unpriced.empty()) {
         ImGui::TextDisabled("%s", Tr("prices_all_priced"));
     } else {
         float listH = ImGui::GetTextLineHeightWithSpacing()
@@ -202,7 +198,7 @@ void DrawCustomPricesTab(const SettingsDeps& d) {
                 ImGui::PushID(name.c_str());
                 if (ImGui::SmallButton(TrId("prices_set_price"))) {
                     s_editName = name;
-                    // only set base when item is actually unique (has both names)
+                    // the base belongs in the name only of an item that has one of its own
                     s_editBase = (it != snap.end() && !it->second.uniqueName.empty())
                                  ? it->second.baseTypeName : std::string();
                     snprintf(s_editBuf, sizeof(s_editBuf), "0.0");
@@ -214,7 +210,6 @@ void DrawCustomPricesTab(const SettingsDeps& d) {
         }
     }
 
-    // ── Set / edit a custom price (exalted value -> chaos via current rate) ─────
     if (s_editMode) {
         ImGui::Spacing();
         ImGui::SeparatorText(Tr("prices_section_set"));
@@ -227,8 +222,8 @@ void DrawCustomPricesTab(const SettingsDeps& d) {
             try {
                 float valEx = std::stof(s_editBuf);
                 if (valEx > 0.f) {
-                    const std::string key = PriceProvider::ToLower(s_editName);  // MANDATORY key
-                    pp.Custom()[key]      = valEx;  // stored in exalts, converted at lookup
+                    const std::string key = PriceProvider::ToLower(s_editName);
+                    pp.Custom()[key]      = valEx;
                     pp.CustomNames()[key] = s_editName;
                     pp.CustomBase()[key]  = s_editBase;
                     SaveCustomPrices(d.dir, pp);
@@ -240,10 +235,9 @@ void DrawCustomPricesTab(const SettingsDeps& d) {
         if (ImGui::Button(TrId("prices_cancel"))) s_editMode = false;
     }
 
-    // ── Existing custom prices ─────────────────────────────────────────────────
     ImGui::Spacing();
     ImGui::SeparatorText(Tr("prices_section_custom"));
-    (void)exRate;
+    if (pp.CustomUnsaved() && pp.CustomFile() != StoredFile::Locked) WarnNote(Tr("prices_save_failed"));
     if (pp.Custom().empty()) {
         ImGui::TextDisabled("%s", Tr("prices_none"));
         return;
@@ -303,19 +297,20 @@ void DrawStatisticsTab(const SettingsDeps& d) {
 }
 
 void DrawZonesTab(const SettingsDeps& d) {
+    UnreadFileNote("zone_names.json", d.zones->File());
     if (d.zonesView) d.zonesView->Draw(d);
 }
 
 void DrawHivebloodTab(const SettingsDeps& d) {
     OverlaySettings& s = *d.settings;
-    auto save = [&] { SaveSettings(d.dir, s); };
+    auto save = [&] { d.SettingsChanged(); };
 
     ImGui::SeparatorText(Tr("hive_section"));
     if (ImGui::Checkbox(TrId("hive_show"), &s.hbShow))      save();
     ImGui::Spacing();
     const std::string warnLabel = TrF("hive_warn_near_cap", { { "cap", FormatThousands(100000) } }) + "###hive_warn_near_cap";
     if (ImGui::Checkbox(warnLabel.c_str(), &s.hbWarnNearCap)) save();
-    if (ImGui::SliderInt(TrId("hive_warn_threshold"), &s.hbWarnThreshold, 50000, 100000)) save();
+    if (ImGui::SliderInt(TrId("hive_warn_threshold"), &s.hbWarnThreshold, 50000, 100000, "%d", ImGuiSliderFlags_AlwaysClamp)) save();
     if (ImGui::Checkbox(TrId("hive_show_map_gains"), &s.hbShowMapGains)) save();
 
     ImGui::SeparatorText(Tr("live_section"));
@@ -330,7 +325,7 @@ void DrawHivebloodTab(const SettingsDeps& d) {
 
 void DrawBeaconsTab(const SettingsDeps& d) {
     OverlaySettings& s = *d.settings;
-    auto save = [&] { SaveSettings(d.dir, s); };
+    auto save = [&] { d.SettingsChanged(); };
 
     ImGui::SeparatorText(Tr("atziri_section"));
     ImGui::TextDisabled("%s", Tr("atziri_note"));
@@ -338,7 +333,7 @@ void DrawBeaconsTab(const SettingsDeps& d) {
     if (ImGui::Checkbox(TrId("atziri_sound"), &s.itSound))       save();
     if (s.itSound) {
         ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12.f);
-        if (ImGui::SliderFloat(TrId("atziri_volume"), &s.itVolume, 0.f, 1.f, "%.2f")) save();
+        if (ImGui::SliderFloat(TrId("atziri_volume"), &s.itVolume, 0.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) save();
         ImGui::SameLine();
         if (ImGui::Button(TrId("atziri_test")) && d.onTestSound) d.onTestSound(s.itVolume);
     }
@@ -355,7 +350,7 @@ void DrawBeaconsTab(const SettingsDeps& d) {
 
 void DrawKillsTab(const SettingsDeps& d) {
     OverlaySettings& s = *d.settings;
-    auto save = [&] { SaveSettings(d.dir, s); };
+    auto save = [&] { d.SettingsChanged(); };
 
     ImGui::SeparatorText(Tr("kills_section"));
     if (ImGui::Checkbox(TrId("kills_show"), &s.kcShow)) save();

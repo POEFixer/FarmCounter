@@ -1,18 +1,14 @@
 #include "ZoneNames.h"
 #include "ZoneCatalog.h"
-#include "../../../POEFixer/core/FileIO.h"
-#include <nlohmann/json.hpp>
-#include <fstream>
+#include "ConfigFile.h"
 #include <string>
-#include <system_error>
 
 namespace fs = std::filesystem;
 using nlohmann::json;
 
 namespace {
 const std::unordered_map<std::string, std::string>& OfficialNames() {
-    // Immutable storage keeps Display's existing reference-return contract safe
-    // across Register/Load and unordered-map rehashes in the user's overrides.
+    // Built once and never changed: Display hands out references into it.
     static const auto names = [] {
         std::unordered_map<std::string, std::string> result;
         result.reserve(ZoneCatalog::Entries().size());
@@ -24,35 +20,40 @@ const std::unordered_map<std::string, std::string>& OfficialNames() {
 
 bool SaveNames(const fs::path& dir, const std::unordered_map<std::string, std::string>& names) {
     if (dir.empty()) return false;
-    std::error_code ec;
-    fs::create_directories(dir, ec);
-    if (ec) return false;
     json document = json::object();
     for (const auto& [raw, display] : names) document[raw] = display;
-    const auto payload = document.dump(4, ' ', false, json::error_handler_t::replace) + "\n";
-    return FileIO::AtomicWriteBackup(dir / "zone_names.json", payload);
+    return ConfigFile::Write(dir / "zone_names.json", document);
 }
 } // namespace
 
 void ZoneNames::Load(const fs::path& dir) {
-    m_names.clear();
-    ++m_revision;
     if (dir.empty()) return;
-    fs::path p = dir / "zone_names.json";
-    std::ifstream f(p);
-    if (!f.is_open()) return;
-    json j = json::parse(f, nullptr, /*allow_exceptions=*/false);
-    if (j.is_discarded() || !j.is_object()) return;
-    for (auto it = j.begin(); it != j.end(); ++it)
-        if (it.value().is_string() && !it.key().empty())
-            m_names[it.key()] = it.value().get<std::string>();
+    json j;
+    const StoredFile read = ConfigFile::Read(dir / "zone_names.json", j,
+        [](const json& document) { return document.is_object(); });
+    if (KeepsMemory(m_file, read)) return;
+    if (!IsUnread(read)) {
+        std::unordered_map<std::string, std::string> names;
+        if (j.is_object())
+            for (auto it = j.begin(); it != j.end(); ++it)
+                if (it.value().is_string() && !it.key().empty())
+                    names[it.key()] = it.value().get<std::string>();
+        // The areas entered while the file could not be read join the ones it holds.
+        const size_t stored = names.size();
+        if (IsUnread(m_file)) names.insert(m_names.begin(), m_names.end());
+        m_names.swap(names);
+        if (m_names.size() != stored) SaveNames(dir, m_names);
+    }
+    m_file = read;
+    ++m_revision;
 }
-
-bool ZoneNames::Save(const fs::path& dir) const { return SaveNames(dir, m_names); }
 
 void ZoneNames::Register(const fs::path& dir, const std::string& raw) {
     if (raw.empty()) return;
-    if (m_names.emplace(raw, "").second) { ++m_revision; Save(dir); }
+    if (IsUnread(m_file)) Load(dir);
+    if (!m_names.emplace(raw, "").second) return;
+    ++m_revision;
+    if (!IsUnread(m_file)) SaveNames(dir, m_names);
 }
 
 const std::string& ZoneNames::Display(const std::string& raw) const {
@@ -85,16 +86,18 @@ const std::string& ZoneNames::CategoryDisplay(const std::string& key) const {
 
 bool ZoneNames::SetOverride(const fs::path& dir, const std::string& raw, const std::string& display) {
     if (raw.empty()) return false;
+    if (IsUnread(m_file)) Load(dir);
+    if (m_file == StoredFile::Locked) return false;   // its names would be lost
     auto updated = m_names;
     updated[raw] = display;
     if (!SaveNames(dir, updated)) return false;
+    m_file = StoredFile::Loaded;
     m_names.swap(updated);
     ++m_revision;
     return true;
 }
 
 bool ZoneNames::ResetOverride(const fs::path& dir, const std::string& raw) {
-    // Keep the row registered; a reset restores its generated default, and a
-    // future catalog regeneration still cannot overwrite the user's other rows.
+    // The area stays in the list, with the game's name again.
     return SetOverride(dir, raw, "");
 }

@@ -7,8 +7,7 @@
 struct SettingsDeps;
 class ZoneNames;
 
-// Owned by the plugin shell. Draft text survives redraws, registry refreshes,
-// and other tabs; separate plugin/editor instances never share input state.
+// The Zones tab. The text being edited stays while the list is built anew or another tab is shown.
 class ZonesView {
 public:
     void Draw(const SettingsDeps& deps);

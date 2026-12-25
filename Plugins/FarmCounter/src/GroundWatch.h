@@ -1,5 +1,5 @@
 #pragma once
-// GroundWatch.h — what is picked up from the ground during a stash visit.
+// What is picked up from the ground during a stash visit.
 //
 // While a stash is open, or was a moment ago, an item new in the backpack came out of the stash or from
 // the ground. A drop near the player that is gone at the next look was picked up. Looked at only during
