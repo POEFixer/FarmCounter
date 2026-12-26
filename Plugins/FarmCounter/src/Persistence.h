@@ -22,7 +22,7 @@ struct OverlaySettings {
     float windowPosX        = -1.0f;
     float windowPosY        = -1.0f;
     bool  itShow            = true;  // it*: the Atziri beacons
-    bool  itSound           = true;
+    bool  itSound           = false; // on for an earlier user without a stored value (LoadSettings)
     float itVolume          = 0.5f;
     bool  itSeparate        = false; // in their own window (its Close turns this off)
     float itOverlayX        = -1.0f; // as windowPosX
@@ -39,8 +39,9 @@ struct OverlaySettings {
     bool  hbShowMapGains    = true;
 };
 
-// config/settings.json. `out` keeps its values when the file cannot be read. Saving returns false when
-// nothing could be written.
+// config/settings.json. `out` keeps its values when the file cannot be read, except itSound: the sound was
+// on by default before 1.1.6, so whoever has a settings file without a readable value for it keeps it on.
+// Saving returns false when nothing could be written.
 StoredFile LoadSettings(const std::filesystem::path& dir, OverlaySettings& out);
 bool SaveSettings(const std::filesystem::path& dir, const OverlaySettings& s);
 

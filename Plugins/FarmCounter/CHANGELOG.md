@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.6
+
+- The sound after a Vaal Beacon is off when you install the plugin. To hear it, tick "Sound on beacon gain" on the plugin's Atziri tab. If you already had the plugin, your setting stays as it is.
+
 ## 1.1.5
 
 - Drops picked up right before you take a portal, or right after you come back to the map, are counted, and nothing is counted twice after a return.

@@ -41,9 +41,9 @@ std::string GetS(const json& j, const char* k)      { auto it = j.find(k); retur
 
 // The older .txt formats: only read, so an update keeps the user's configuration.
 
-void LoadSettingsLegacy(const fs::path& p, OverlaySettings& out) {
+bool LoadSettingsLegacy(const fs::path& p, OverlaySettings& out) {
     std::ifstream f(p);
-    if (!f.is_open()) return;
+    if (!f.is_open()) return false;
     std::string line;
     while (std::getline(f, line)) {
         auto eq = line.find('=');
@@ -73,6 +73,7 @@ void LoadSettingsLegacy(const fs::path& p, OverlaySettings& out) {
         else if (key == "HbWarnThreshold")   { try { out.hbWarnThreshold = std::clamp(std::stoi(val), 50000, 100000); } catch (...) {} }
         else if (key == "HbShowMapGains")    out.hbShowMapGains = (val == "1");
     }
+    return !f.bad();
 }
 
 bool LoadCustomPricesLegacy(const fs::path& p, PriceProvider& pp) {
@@ -143,6 +144,10 @@ StoredFile LoadSettings(const fs::path& dir, OverlaySettings& out) {
     json j;
     const StoredFile read = ConfigFile::Read(dir / "config" / "settings.json", j,
         [](const json& document) { return document.is_object(); });
+    const auto legacyPath = dir / "config" / "settings.txt";
+    std::error_code ec;
+    const bool hasLegacy = read == StoredFile::Missing && (fs::exists(legacyPath, ec) || ec);
+    if (read != StoredFile::Missing || hasLegacy) out.itSound = true;   // an earlier user; the file's value follows
     if (IsUnread(read)) return read;
     if (read != StoredFile::Missing) {
         out.showItems         = GetB(j, "showItems",         out.showItems);
@@ -176,8 +181,8 @@ StoredFile LoadSettings(const fs::path& dir, OverlaySettings& out) {
         out.hbShowMapGains    = GetB(j, "hbShowMapGains",    out.hbShowMapGains);
         return read;
     }
-    LoadSettingsLegacy(dir / "config" / "settings.txt", out);
-    return read;
+    // Not read is not missing: the defaults would be saved in its place.
+    return hasLegacy && !LoadSettingsLegacy(legacyPath, out) ? StoredFile::Locked : read;
 }
 
 // custom_prices.json is an array of { "name": display name, "base": base type ("" for non-unique),

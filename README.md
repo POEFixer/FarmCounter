@@ -1,6 +1,6 @@
 # FarmCounter
 
-Current version: 1.1.5
+Current version: 1.1.6
 
 Requires POE2Fixer 366 or newer.
 
@@ -22,6 +22,14 @@ Hiveblood and beacons spent between two visits of a map do not lower its gain.
 Towns, hideouts, the Vaal Ruins in front of Atziri's Temple and the Monastery of
 the Keepers are not map runs. A visit there pauses the current run; going back
 into the same map or Temple continues it.
+
+## Atziri beacons
+
+The counter of Atziri beacons (N / 60) goes up after a Vaal Beacon on a map. On
+the Atziri tab, **Sound on beacon gain** plays a short beep each time it does;
+**Volume** and **Test** appear below the box once it is ticked. The box is off when
+you install the plugin. Up to version 1.1.5 it was on: whoever had the plugin
+before 1.1.6 keeps the setting they had.
 
 ## Statistics
 

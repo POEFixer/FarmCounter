@@ -220,7 +220,8 @@ private:
         const StoredFile before = m_settingsFile;
         const StoredFile read = ::LoadSettings(m_dir, stored);
         if (KeepsMemory(before, read)) return;
-        if (!IsUnread(read)) m_settings = stored;
+        // Unread at the start: the defaults, with the beacon sound LoadSettings chose for an earlier user.
+        if (!IsUnread(read) || before == StoredFile::NotRead) m_settings = stored;
         m_settingsFile = read;
         Report("config/settings.json", before, read);
     }
@@ -311,6 +312,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "FarmCounter",
     "Farm Counter",
-    "1.1.5",
+    "1.1.6",
     "POEFixer",
     "Records your map runs: loot value, map time, kills, gold and XP per hour, with run history and statistics per map type.")
