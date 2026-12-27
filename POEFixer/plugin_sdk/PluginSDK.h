@@ -1738,8 +1738,11 @@ public:
 
     // True while host automation drives the game's input (crafting, which also
     // suppresses plugin inventory scans; memory-mode trade and Manual Buy; the
-    // auto-stash trip; trade recovery; the lobby auto-login): a plugin that drives
-    // input should hold still. False on a host older than this call.
+    // auto-stash trip; trade recovery; the lobby auto-login; the Currency Exchange in
+    // Memory mode, only during each click or key of an order): a plugin that drives
+    // input should hold still, and during a run of the exchange (Exchange.GetStatus())
+    // for as long as it can: every input of yours makes the run wait ten seconds.
+    // False on a host older than this call.
     bool IsHostAutomationActive() const {
         return HasHostAutomationFlag() && m_host->get_host_automation_active() != 0;
     }
@@ -3307,6 +3310,421 @@ public:
     }
 };
 
+// What the exchange functions answer (PSDK_EXCHANGE_*, plus Unsupported). Everything but Ok changed nothing.
+enum class ExchangeResult : int32_t {
+    Ok            = PSDK_EXCHANGE_OK,
+    BadArgument   = PSDK_EXCHANGE_BAD_ARGUMENT,
+    NotEnabled    = PSDK_EXCHANGE_NOT_ENABLED,
+    NoPermission  = PSDK_EXCHANGE_NO_PERMISSION,    // the user's switch in your plugin's tab is off
+    NoTrade       = PSDK_EXCHANGE_NO_TRADE,         // his key has no trade
+    NoPacketTrade = PSDK_EXCHANGE_NO_PACKET_TRADE,
+    NoServer      = PSDK_EXCHANGE_NO_SERVER,
+    SwitchedOff   = PSDK_EXCHANGE_SWITCHED_OFF,
+    NotReady      = PSDK_EXCHANGE_NOT_READY,
+    HeldByUser    = PSDK_EXCHANGE_HELD_BY_USER,     // he pressed Stop: wait for him, do not ask in a loop
+    NoSession     = PSDK_EXCHANGE_NO_SESSION,
+    SafetyStop    = PSDK_EXCHANGE_SAFETY_STOP,
+    GoldStop      = PSDK_EXCHANGE_GOLD_STOP,
+    Lobby         = PSDK_EXCHANGE_LOBBY,
+    TooSoon       = PSDK_EXCHANGE_TOO_SOON,
+    NoRule        = PSDK_EXCHANGE_NO_RULE,
+    RuleNotFound  = PSDK_EXCHANGE_RULE_NOT_FOUND,
+    RuleCount     = PSDK_EXCHANGE_RULE_COUNT,
+    RuleKind      = PSDK_EXCHANGE_RULE_KIND,
+    RuleItem      = PSDK_EXCHANGE_RULE_ITEM,
+    RuleAmount    = PSDK_EXCHANGE_RULE_AMOUNT,
+    RuleTotal     = PSDK_EXCHANGE_RULE_TOTAL,
+    RulePrice     = PSDK_EXCHANGE_RULE_PRICE,
+    PairHeld      = PSDK_EXCHANGE_PAIR_HELD,        // the game's refusals or his Close of an order: wait for tomorrow or for him
+    Failed        = PSDK_EXCHANGE_FAILED,
+    Unsupported   = -100,                           // a host older than desktop 430
+};
+
+// An English sentence for your log or a tooltip.
+inline const char* Describe(ExchangeResult result) {
+    switch (result) {
+        case ExchangeResult::Ok:            return "Done.";
+        case ExchangeResult::BadArgument:   return "The plugin asked for something the program does not know.";
+        case ExchangeResult::NotEnabled:    return "The plugin is turned off.";
+        case ExchangeResult::NoPermission:  return "The plugin may not trade. Allow it in its tab under Plugins.";
+        case ExchangeResult::NoTrade:       return "The key has no trade.";
+        case ExchangeResult::NoPacketTrade: return "The scan method is Packages and the key has no packet trade.";
+        case ExchangeResult::NoServer:      return "The licence cannot be confirmed right now. If this lasts, the plugin is turned off and its rules end.";
+        case ExchangeResult::SwitchedOff:   return "The Currency Exchange is switched off for now.";
+        case ExchangeResult::NotReady:      return "The Currency Exchange is not ready: its settings are not read yet or cannot be read.";
+        case ExchangeResult::HeldByUser:    return "You pressed Stop on the Currency Exchange page. Start the exchange there yourself, or allow the plugin again in its tab.";
+        case ExchangeResult::NoSession:     return "No account is signed in for Packages mode.";
+        case ExchangeResult::SafetyStop:    return "A trade safety stop stands.";
+        case ExchangeResult::GoldStop:      return "The gold is below the trade minimum.";
+        case ExchangeResult::Lobby:         return "The game is in the lobby.";
+        case ExchangeResult::TooSoon:       return "It is too soon after the last run, or after a refused order of these two items. Try again in a few minutes.";
+        case ExchangeResult::NoRule:        return "The plugin has no rule that is switched on.";
+        case ExchangeResult::RuleNotFound:  return "The plugin has no such rule.";
+        case ExchangeResult::RuleCount:     return "There is no room for another rule.";
+        case ExchangeResult::RuleKind:      return "A plugin's rule buys or sells, and keeps doing the one it began with.";
+        case ExchangeResult::RuleItem:      return "The exchange does not list this item, or the rule trades another one.";
+        case ExchangeResult::RuleAmount:    return "An order takes 1 to 999999 units.";
+        case ExchangeResult::RuleTotal:     return "A rule needs a total of 1 to 999999999 units.";
+        case ExchangeResult::RulePrice:     return "The price is out of range, or no order of this size can say it.";
+        case ExchangeResult::PairHeld:      return "The game refused orders of these two items, or you closed one. It waits until tomorrow, until you start the exchange yourself, or until you allow the plugin again.";
+        case ExchangeResult::Failed:        return "The program could not do it.";
+        case ExchangeResult::Unsupported:   return "This needs POE2Fixer 430 or newer.";
+    }
+    return "";
+}
+
+// English words for PSDK_EXCHANGE_RULE_* and PSDK_EXCHANGE_WHY_*, "" for a number of a newer host.
+inline const char* ExchangeStateText(int32_t state) {
+    switch (state) {
+        case PSDK_EXCHANGE_RULE_OFF:             return "switched off";
+        case PSDK_EXCHANGE_RULE_IDLE:            return "no run works on it";
+        case PSDK_EXCHANGE_RULE_WORKING:         return "about to place an order";
+        case PSDK_EXCHANGE_RULE_LISTED:          return "its order is open";
+        case PSDK_EXCHANGE_RULE_COLLECTING:      return "all traded, the last order waits to be collected";
+        case PSDK_EXCHANGE_RULE_WAITING:         return "waiting";
+        case PSDK_EXCHANGE_RULE_PAUSED:          return "refused by the game, paused until tomorrow";
+        case PSDK_EXCHANGE_RULE_CLOSED_BY_HAND:  return "its order was closed by hand";
+        case PSDK_EXCHANGE_RULE_ELSEWHERE:       return "its order is open on another account or in another league";
+        case PSDK_EXCHANGE_RULE_DONE:            return "done";
+        case PSDK_EXCHANGE_RULE_REMOVED:         return "removed";
+        case PSDK_EXCHANGE_RULE_REMOVED_BY_USER: return "removed by the user";
+        case PSDK_EXCHANGE_RULE_NO_ROOM:         return "ended: the user's own rules needed its place";
+        case PSDK_EXCHANGE_RULE_WITHDRAWN:       return "ended: the permission was taken back";
+        case PSDK_EXCHANGE_RULE_PLUGIN_OFF:      return "ended: the plugin was turned off";
+    }
+    return "";
+}
+inline const char* ExchangeReasonText(int32_t reason) {
+    switch (reason) {
+        case PSDK_EXCHANGE_WHY_NOT_READY:      return "the session or the game is not ready";
+        case PSDK_EXCHANGE_WHY_PURCHASE:       return "a purchase goes first";
+        case PSDK_EXCHANGE_WHY_NOTHING_DUE:    return "nothing to do now";
+        case PSDK_EXCHANGE_WHY_NO_SLOTS:       return "every order slot is taken";
+        case PSDK_EXCHANGE_WHY_GOLD_RESERVE:   return "the gold is at the reserve";
+        case PSDK_EXCHANGE_WHY_GOLD_DAILY:     return "the day's gold limit is reached";
+        case PSDK_EXCHANGE_WHY_UNITS:          return "its daily limit or its total leaves no room for another order";
+        case PSDK_EXCHANGE_WHY_NO_FEE:         return "the game gave no fee";
+        case PSDK_EXCHANGE_WHY_NO_MARKET:      return "nobody offers this pair";
+        case PSDK_EXCHANGE_WHY_CROSS_GUARD:    return "the price is too far from the market";
+        case PSDK_EXCHANGE_WHY_PROTECTED:      return "what it pays with is in a protected cell";
+        case PSDK_EXCHANGE_WHY_RATIO:          return "no order can say this price for this amount";
+        case PSDK_EXCHANGE_WHY_NO_ROOM:        return "no free cell in the backpack";
+        case PSDK_EXCHANGE_WHY_STASH_FULL:     return "the stash is full";
+        case PSDK_EXCHANGE_WHY_NEXT_TRY:       return "the last try failed, the next one comes";
+        case PSDK_EXCHANGE_WHY_PAUSED:         return "paused until tomorrow";
+        case PSDK_EXCHANGE_WHY_NO_NPC:         return "no exchange NPC in the hideout";
+        case PSDK_EXCHANGE_WHY_NOT_IN_HIDEOUT: return "the character is not in the hideout";
+        case PSDK_EXCHANGE_WHY_BUSY:           return "a step is under way";
+        case PSDK_EXCHANGE_WHY_FEE_OVERFLOW:   return "the fee is more than the game can take";
+        case PSDK_EXCHANGE_WHY_UNPROVEN_ORDER: return "an open order may be its own";
+        case PSDK_EXCHANGE_WHY_CLOSED_BY_HAND: return "its order was closed by hand";
+        case PSDK_EXCHANGE_WHY_FILL_UNKNOWN:   return "nobody saw what its order traded";
+        case PSDK_EXCHANGE_WHY_FLIP_AMOUNT:    return "the sale would ask too much for so few units";
+        case PSDK_EXCHANGE_WHY_NOT_COLLECTED:  return "what it sells is still in an order";
+        case PSDK_EXCHANGE_WHY_WINDOW_ENDING:  return "its schedule ends in minutes";
+    }
+    return "";
+}
+
+enum class ExchangeKind : int32_t { Sell = PSDK_EXCHANGE_SELL, Buy = PSDK_EXCHANGE_BUY, Flip = PSDK_EXCHANGE_FLIP };
+
+// A rule of your own. Prices are ForItem per 1 Item, percents are of the market's best competing price; six decimal
+// places count.
+struct ExchangeRuleRequest {
+    ExchangeKind Kind = ExchangeKind::Buy;   // Buy or Sell
+    uint32_t Item = 0;                       // ExchangeService::FindItem
+    uint32_t ForItem = 0;                    // what it is paid with, or sold for
+    uint32_t Amount = 1;                     // units of Item in one order
+    uint64_t Total = 0;                      // REQUIRED: units in all, then the rule is done
+    bool     AtMarket = true;                // Percent and the bounds, else Price
+    double   Price = 0.0;
+    double   Percent = 0.0;                  // +2.0: 2% above the market
+    double   MinPrice = 0.0;                 // 0 = no bound. Set MaxPrice for a Buy and MinPrice for a Sell: the
+    double   MaxPrice = 0.0;                 //   market can move while nobody looks
+    bool     Enabled = true;
+};
+
+struct ExchangeRule {
+    uint32_t Id = 0;
+    bool     Own = false;                    // yours; otherwise a rule of the user's
+    ExchangeKind Kind = ExchangeKind::Buy;
+    bool     Enabled = false;
+    int32_t  State = PSDK_EXCHANGE_RULE_IDLE;     // PSDK_EXCHANGE_RULE_*
+    int32_t  Reason = PSDK_EXCHANGE_WHY_NONE;     // PSDK_EXCHANGE_WHY_*
+    int32_t  GameCode = 0;
+    uint32_t Item = 0, ForItem = 0;
+    std::string ItemName, ForItemName;       // English, as Prices.LookupPrice takes them
+    std::string Name;                        // the user's name for a rule of his
+    uint32_t Amount = 0;
+    bool     AtMarket = false;
+    double   Price = 0.0, Percent = 0.0, MinPrice = 0.0, MaxPrice = 0.0;
+    uint64_t Total = 0;                      // 0: a rule of the user's
+    uint64_t Counted = 0;                    // traded, or asked by its open order: Total - Counted is left
+    uint64_t Traded = 0;
+    uint64_t UnitsToday = 0;
+    uint32_t LimitPerDay = 0;
+    bool Ended() const { return State >= PSDK_EXCHANGE_RULE_DONE; }
+
+    static ExchangeRule FromAbi(const ExchangeRuleAbi& a) {
+        ExchangeRule r;
+        r.Id = a.rule_id;
+        r.Own = a.owner == PSDK_EXCHANGE_OWNER_OWN;
+        r.Kind = static_cast<ExchangeKind>(a.kind);
+        r.Enabled = a.enabled != 0;
+        r.State = a.state;
+        r.Reason = a.reason;
+        r.GameCode = a.game_code;
+        r.Item = a.item;
+        r.ForItem = a.for_item;
+        if (a.item_name) r.ItemName = a.item_name;
+        if (a.for_item_name) r.ForItemName = a.for_item_name;
+        if (a.name) r.Name = a.name;
+        r.Amount = a.amount;
+        r.AtMarket = a.price_mode == PSDK_EXCHANGE_PRICE_MARKET;
+        r.Price = static_cast<double>(a.price_micro) / 1e6;
+        r.Percent = static_cast<double>(a.percent_micro) / 1e6;
+        r.MinPrice = static_cast<double>(a.min_micro) / 1e6;
+        r.MaxPrice = static_cast<double>(a.max_micro) / 1e6;
+        r.Total = a.total;
+        r.Counted = a.counted;
+        r.Traded = a.traded;
+        r.UnitsToday = a.units_today;
+        r.LimitPerDay = a.limit_per_day;
+        return r;
+    }
+};
+
+struct ExchangeOrder {
+    uint32_t Id = 0;                         // for this session; PlacedAt and the items name an order for good
+    uint64_t PlacedAt = 0;                   // unix seconds
+    uint32_t Selling = 0, Buying = 0;
+    std::string SellingName, BuyingName;     // English
+    uint32_t SellingTotal = 0, SellingLeft = 0;
+    uint32_t BuyingTotal = 0, BuyingReceived = 0;
+    uint32_t RatioBuying = 0, RatioSelling = 0;     // the order's price
+    uint32_t MarketBuying = 0, MarketSelling = 0;   // the market's with it; 0 : 0 for none
+    uint64_t Gold = 0;
+    int32_t  State = PSDK_EXCHANGE_ORDER_OPEN;      // PSDK_EXCHANGE_ORDER_*
+    int32_t  Owner = PSDK_EXCHANGE_OWNER_BY_HAND;   // PSDK_EXCHANGE_OWNER_*
+    uint32_t RuleId = 0;
+    bool     InLeague = true;
+
+    static ExchangeOrder FromAbi(const ExchangeOrderAbi& a) {
+        ExchangeOrder o;
+        o.Id = a.order_id;
+        o.PlacedAt = a.placed_at;
+        o.Selling = a.selling;
+        o.Buying = a.buying;
+        if (a.selling_name) o.SellingName = a.selling_name;
+        if (a.buying_name) o.BuyingName = a.buying_name;
+        o.SellingTotal = a.selling_total;
+        o.SellingLeft = a.selling_left;
+        o.BuyingTotal = a.buying_total;
+        o.BuyingReceived = a.buying_received;
+        o.RatioBuying = a.ratio_buying;
+        o.RatioSelling = a.ratio_selling;
+        o.MarketBuying = a.market_buying;
+        o.MarketSelling = a.market_selling;
+        o.Gold = a.gold;
+        o.State = a.state;
+        o.Owner = a.owner;
+        o.RuleId = a.rule_id;
+        o.InLeague = a.in_league != 0;
+        return o;
+    }
+};
+
+struct ExchangeStatus {
+    ExchangeResult Available = ExchangeResult::Unsupported;   // Ok, or why nothing can be read
+    ExchangeResult CanStart  = ExchangeResult::Unsupported;   // what Start() would answer now
+    bool Permission = false;      // the user allows your plugin to trade; only he can change it
+    bool HeldByUser = false;
+    bool OwnRun = false;          // you asked for a run and it still stands
+    int  OwnRules = 0, MaxOwnRules = 0;
+    int32_t RunState  = PSDK_EXCHANGE_RUN_STOPPED;   // PSDK_EXCHANGE_RUN_*
+    int32_t StartedBy = PSDK_EXCHANGE_BY_NOBODY;     // PSDK_EXCHANGE_BY_*
+    int32_t LastStop  = PSDK_EXCHANGE_STOP_NONE;     // PSDK_EXCHANGE_STOP_*
+    int32_t Reason    = PSDK_EXCHANGE_WHY_NONE;      // PSDK_EXCHANGE_WHY_*
+    bool PackagesMode = false;
+    bool OrdersKnown = false;
+    int  Slots = 0, SlotsFree = -1;
+    uint64_t GoldToday = 0;
+    int64_t  Gold = -1;
+    uint64_t Revision = 0;        // moves with everything the calls answer: compare it instead of the lists
+    std::string Plugins;          // the plugins that asked for the run
+    std::string StateText;        // the program's own words, in its language
+    std::string LastStopText;
+    bool Running() const { return RunState != PSDK_EXCHANGE_RUN_STOPPED; }
+};
+
+// Answer: Ok, or why the list is empty.
+struct ExchangeOrderList {
+    ExchangeResult Result = ExchangeResult::Unsupported;
+    uint64_t Revision = 0;
+    std::vector<ExchangeOrder> Orders;
+};
+struct ExchangeRuleList {
+    ExchangeResult Result = ExchangeResult::Unsupported;
+    uint64_t Revision = 0;
+    std::vector<ExchangeRule> Rules;   // the user's, then yours
+};
+
+// The program's Currency Exchange (desktop 430+), reached as ctx()->Exchange, from any thread. Reading needs a key with
+// trade. Trading also needs the user's permission for your plugin, a switch in its tab that is off until he sets it and
+// that shows once your plugin asked GetStatus(): show GetStatus().Permission in your settings and tell him where it is.
+// Never ask in a loop: Start answers why not, and GetStatus().CanStart says when it would work. Your rules live until
+// their total is traded or your plugin is turned off, which the program also does by itself while it cannot confirm the
+// licence (a longer loss of the connection). After OnEnable add only the rest: GetRule still answers for your last
+// rules, and Total - Counted is what is left. A restart of the program forgets them, so save what must outlive it. The
+// user's own options (gold reserve and daily limit, the guard against a price far from the market, protected cells while
+// trade runs, stash tabs, slots) hold for them too, and only he answers a refusal of the game or his own Close early.
+class ExchangeService {
+    const HostAbi* m_host = nullptr;
+    void*          m_plugin_token = nullptr;
+
+    // A decimal as the host counts it, or a value no field takes.
+    static int64_t Micro(double value) {
+        return value >= -1e12 && value <= 1e12 ? static_cast<int64_t>(value < 0 ? value * 1e6 - 0.5 : value * 1e6 + 0.5) : INT64_MIN;
+    }
+    static ExchangeRuleRequestAbi ToAbi(const ExchangeRuleRequest& rule) {
+        ExchangeRuleRequestAbi a{};
+        a.size_bytes = sizeof(a);
+        a.kind = static_cast<int32_t>(rule.Kind);
+        a.item = rule.Item;
+        a.for_item = rule.ForItem;
+        a.amount = rule.Amount;
+        a.enabled = rule.Enabled ? 1 : 0;
+        a.total = rule.Total;
+        a.price_mode = rule.AtMarket ? PSDK_EXCHANGE_PRICE_MARKET : PSDK_EXCHANGE_PRICE_EXACT;
+        a.price_micro = Micro(rule.Price);
+        a.percent_micro = Micro(rule.Percent);
+        a.min_micro = Micro(rule.MinPrice);
+        a.max_micro = Micro(rule.MaxPrice);
+        return a;
+    }
+    template <size_t N>
+    static std::string Text(char (&buf)[N]) {
+        buf[N - 1] = '\0';
+        return buf;
+    }
+
+public:
+    void Init(const HostAbi* host, void* token) {
+        m_host         = host;
+        m_plugin_token = token;
+    }
+
+    // The host has the exchange for plugins (all ten calls).
+    bool IsSupported() const {
+        return m_host && m_host->size_bytes >= offsetof(HostAbi, stop_exchange) + sizeof(m_host->stop_exchange) &&
+               m_host->get_exchange_status && m_host->enumerate_exchange_orders && m_host->enumerate_exchange_rules &&
+               m_host->get_exchange_rule && m_host->find_exchange_item && m_host->add_exchange_rule &&
+               m_host->update_exchange_rule && m_host->remove_exchange_rule && m_host->start_exchange && m_host->stop_exchange;
+    }
+
+    ExchangeStatus GetStatus() const {
+        ExchangeStatus s;
+        if (!IsSupported()) return s;
+        ExchangeStatusAbi a{};
+        a.size_bytes = sizeof(a);
+        s.Available = static_cast<ExchangeResult>(m_host->get_exchange_status(m_plugin_token, &a));
+        s.CanStart = static_cast<ExchangeResult>(a.can_start != 0 ? a.can_start : PSDK_EXCHANGE_FAILED);
+        s.Permission = a.permission != 0;
+        s.HeldByUser = a.held_by_user != 0;
+        s.OwnRun = a.own_run != 0;
+        s.OwnRules = a.own_rules;
+        s.MaxOwnRules = a.max_own_rules;
+        if (s.Available != ExchangeResult::Ok) return s;
+        s.RunState = a.run_state;
+        s.StartedBy = a.started_by;
+        s.LastStop = a.last_stop;
+        s.Reason = a.reason;
+        s.PackagesMode = a.packages_mode != 0;
+        s.OrdersKnown = a.orders_known != 0;
+        s.Slots = a.slots;
+        s.SlotsFree = a.slots_free;
+        s.GoldToday = a.gold_today;
+        s.Gold = a.gold;
+        s.Revision = a.revision;
+        s.Plugins = Text(a.plugins);
+        s.StateText = Text(a.state_text);
+        s.LastStopText = Text(a.last_stop_text);
+        return s;
+    }
+
+    // The account's orders as the game listed them last, by hand and of other rules too.
+    ExchangeOrderList GetOrders() const {
+        ExchangeOrderList list;
+        if (!IsSupported()) return list;
+        const int32_t rc = m_host->enumerate_exchange_orders(m_plugin_token,
+            [](const ExchangeOrderAbi* o, void* ud) -> int32_t {
+                if (o) static_cast<std::vector<ExchangeOrder>*>(ud)->push_back(ExchangeOrder::FromAbi(*o));
+                return 1;
+            }, &list.Orders, &list.Revision);
+        list.Result = rc < 0 ? static_cast<ExchangeResult>(rc) : ExchangeResult::Ok;
+        return list;
+    }
+
+    // The user's rules and yours, with what each one does now. Never another plugin's.
+    ExchangeRuleList GetRules() const {
+        ExchangeRuleList list;
+        if (!IsSupported()) return list;
+        const int32_t rc = m_host->enumerate_exchange_rules(m_plugin_token,
+            [](const ExchangeRuleAbi* r, void* ud) -> int32_t {
+                if (r) static_cast<std::vector<ExchangeRule>*>(ud)->push_back(ExchangeRule::FromAbi(*r));
+                return 1;
+            }, &list.Rules, &list.Revision);
+        list.Result = rc < 0 ? static_cast<ExchangeResult>(rc) : ExchangeResult::Ok;
+        return list;
+    }
+
+    // One of your rules, also after it ended (your last 16): State says how, Traded how far it came.
+    ExchangeResult GetRule(uint32_t ruleId, ExchangeRule& out) const {
+        if (!IsSupported()) return ExchangeResult::Unsupported;
+        ExchangeRuleAbi a{};
+        a.size_bytes = sizeof(a);
+        const auto result = static_cast<ExchangeResult>(m_host->get_exchange_rule(m_plugin_token, ruleId, &a));
+        if (result == ExchangeResult::Ok) out = ExchangeRule::FromAbi(a);
+        return result;
+    }
+
+    // The item's number by its metadata path (the best way: the path of an item you read) or by its name, English or as
+    // the game shows it. 0 when the exchange does not list it.
+    uint32_t FindItem(const std::string& pathOrName) const {
+        uint32_t hash = 0;
+        return IsSupported() && m_host->find_exchange_item(pathOrName.c_str(), &hash) == PSDK_EXCHANGE_OK ? hash : 0;
+    }
+
+    // Adds a rule of your own; its id into *ruleId on Ok. It works in every run of the user's, and in yours.
+    ExchangeResult AddRule(const ExchangeRuleRequest& rule, uint32_t* ruleId = nullptr) const {
+        if (ruleId) *ruleId = 0;
+        if (!IsSupported()) return ExchangeResult::Unsupported;
+        const ExchangeRuleRequestAbi a = ToAbi(rule);
+        uint32_t id = 0;
+        const auto result = static_cast<ExchangeResult>(m_host->add_exchange_rule(m_plugin_token, &a, &id));
+        if (ruleId) *ruleId = id;
+        return result;
+    }
+    // Price, amount, total and the switch: another item or the other direction is another rule.
+    ExchangeResult UpdateRule(uint32_t ruleId, const ExchangeRuleRequest& rule) const {
+        if (!IsSupported()) return ExchangeResult::Unsupported;
+        const ExchangeRuleRequestAbi a = ToAbi(rule);
+        return static_cast<ExchangeResult>(m_host->update_exchange_rule(m_plugin_token, ruleId, &a));
+    }
+    ExchangeResult RemoveRule(uint32_t ruleId) const {
+        return IsSupported() ? static_cast<ExchangeResult>(m_host->remove_exchange_rule(m_plugin_token, ruleId)) : ExchangeResult::Unsupported;
+    }
+
+    // Asks for a run. Ok when one is on or about to begin, or the reason why not. It never signs an account in.
+    ExchangeResult Start() const {
+        return IsSupported() ? static_cast<ExchangeResult>(m_host->start_exchange(m_plugin_token)) : ExchangeResult::Unsupported;
+    }
+    // You want no run any more. The user's own run goes on, with your rules in it: remove or switch them off to stop them.
+    ExchangeResult Stop() const {
+        return IsSupported() ? static_cast<ExchangeResult>(m_host->stop_exchange(m_plugin_token)) : ExchangeResult::Unsupported;
+    }
+};
+
 // The game client's language as the host knows it (LanguageService::GameLanguage).
 struct GameLanguageInfo {
     std::string gameCode = "en";       // Languages.dat code: "en", "fr", "de", "pt-BR", "ru", "th",
@@ -3487,6 +3905,18 @@ struct PriceStatus { bool loaded=false; int totalItems=0;
                      float divineInChaos=0, exaltedInChaos=0;
                      int catsOk=0, catsPending=0, catsFailed=0; };
 
+// Where the prices come from. Unknown: an older host, or a source this header does not know.
+enum class PriceSource : int32_t {
+    Unknown   = PSDK_PRICE_SOURCE_UNKNOWN,
+    PoeNinja  = PSDK_PRICE_SOURCE_POE_NINJA,
+    Poe2Scout = PSDK_PRICE_SOURCE_POE2SCOUT,
+};
+// The source's own name, the same in every language; "" for Unknown.
+inline const char* PriceSourceName(PriceSource source) {
+    return source == PriceSource::PoeNinja ? "poe.ninja" : source == PriceSource::Poe2Scout ? "poe2scout" : "";
+}
+struct PriceOrigin { PriceSource source=PriceSource::Unknown; std::string league; };
+
 class PricesService {
     const PricesServiceAbi* m_abi = nullptr;
     const HostAbi*          m_host = nullptr;
@@ -3548,6 +3978,28 @@ public:
             if (name[0]) r.iconPath = IconPath(name);
         }
         return r;
+    }
+
+    // The host tells the league and the source of its prices (desktop 429+).
+    bool HasOrigin() const {
+        return m_host && m_host->size_bytes >= offsetof(HostAbi, get_prices_origin) + sizeof(m_host->get_prices_origin) &&
+               m_host->get_prices_origin;
+    }
+
+    // The league and the source of the loaded prices; while nothing is loaded, the selected ones. The
+    // source can differ from the selected one: when that site does not answer, the other one's prices are
+    // loaded. league is the exact name the source gives it ("HC Conquerors of Wraeclast"), "" while none
+    // is known. Unknown and "" on an older host. Ask again when GetRevision() changes, not on every frame.
+    PriceOrigin GetOrigin() const {
+        PriceOrigin origin;
+        if (!HasOrigin()) return origin;
+        char league[256] = {};
+        const int32_t source = m_host->get_prices_origin(league, static_cast<int32_t>(sizeof(league)));
+        league[sizeof(league) - 1] = '\0';
+        origin.league = league;
+        if (source == PSDK_PRICE_SOURCE_POE_NINJA || source == PSDK_PRICE_SOURCE_POE2SCOUT)
+            origin.source = static_cast<PriceSource>(source);
+        return origin;
     }
 
     uint64_t GetRevision() const {
@@ -3685,7 +4137,7 @@ struct AtlasNode {
     uint32_t    marker   = 0;       // Record detail: Rite line-map type up to PoE2 0.5; 0 on every node since 1.0
     uint32_t    flags    = 0;       // Record detail: raw type / icon byte, no progress flags (use mapState)
     int         biome    = 0;       // UiState detail: EndGameMapBiomes _rid
-    int         mapState = 0;       // UiState detail: & 3 = 0 unavailable, 1 available, 2 / 3 completed (2 available)
+    int         mapState = 0;       // UiState detail: & 3 = 0 closed, 1 open, 2 failed (entered, not completed), 3 completed
     std::string name;               // Name detail: display name ("" unresolved)
 };
 
@@ -3999,6 +4451,7 @@ struct Context {
     SekhemaService    Sekhema;
     GamepadService    Gamepad;      // desktop 366+: Gamepad.IsSupported()
     LanguageService   Lang;         // desktop 371+: Lang.IsSupported(); English on an older host
+    ExchangeService   Exchange;     // desktop 430+: Exchange.IsSupported()
     void* ImGuiContext = nullptr;
     void* D3DDevice    = nullptr;
 };
@@ -4121,6 +4574,7 @@ inline void PluginSDK_AttachHost(PluginSDK::Plugin* p,
     p->m_ctx.Sekhema   .Init(&abi->sekhema,    abi);
     p->m_ctx.Gamepad   .Init(abi, p);
     p->m_ctx.Lang      .Init(abi);
+    p->m_ctx.Exchange  .Init(abi, p);
     p->m_ctx.ImGuiContext = abi->imgui_context;
     p->m_ctx.D3DDevice    = abi->d3d_device;
     // The plugin's lang/ folder and the host's UI language (PluginI18n.h): English until the

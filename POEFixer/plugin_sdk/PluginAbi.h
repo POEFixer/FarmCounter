@@ -1109,6 +1109,9 @@ typedef struct {
 
 // Item prices from the host's price database. lookup_price returns 1 when the name has a price;
 // chaos / divine / exalt are the same price in three currencies.
+#define PSDK_PRICE_SOURCE_UNKNOWN   0   // HostAbi::get_prices_origin
+#define PSDK_PRICE_SOURCE_POE_NINJA 1
+#define PSDK_PRICE_SOURCE_POE2SCOUT 2
 typedef struct { int32_t found; float chaos; float divine; float exalt; char category[32]; } PriceResultAbi;
 typedef struct { int32_t loaded; int32_t total_items; float divine_in_chaos;
                  float exalted_in_chaos; int32_t cats_ok, cats_pending, cats_failed; } PriceStatusAbi;
@@ -1186,8 +1189,8 @@ typedef struct {
                                 //   reward map); since 1.0 it reads 0 on every node: never rely on it
     uint32_t  flags;            // RECORD: raw type / icon byte, no progress flags: that is map_state
     int32_t   biome;            // UISTATE: EndGameMapBiomes _rid (9 = Breach Stronghold)
-    int32_t   map_state;        // UISTATE: low 2 bits are the state, 0 unavailable, 1 available,
-                                //   2 completed + available, 3 completed + unavailable; mask off the rest
+    int32_t   map_state;        // UISTATE: low 2 bits are the state, 0 closed, 1 open, 2 failed
+                                //   (entered, not completed), 3 completed; mask off the rest
     char      name[64];         // NAME: UTF-8 display name; "" when unresolved
 } AtlasNodeAbi;
 
@@ -1365,6 +1368,237 @@ typedef struct ItemListingAbi {
     char     currency[32];         // the currency code as the note wrote it, ASCII, e.g.
                                    //   "divine"; "" without HAS_PRICE
 } ItemListingAbi;                  // 64 bytes
+
+// The Currency Exchange (the program's Trade -> Currency Exchange), desktop 430+. An item is the HASH32 of its base
+// type, which no game patch moves (find_exchange_item); names are English and fit lookup_price. Prices are for_item per
+// 1 item. Decimals travel as MICRO: a whole count of millionths, 2.45 is 2450000.
+//
+// Every answer of the exchange functions. An enumerate_* call returns a count >= 0 or one of the negative ones.
+#define PSDK_EXCHANGE_OK                 1
+#define PSDK_EXCHANGE_BAD_ARGUMENT      -1   // NULL, a size_bytes too small, a number or a field this host does not know
+#define PSDK_EXCHANGE_NOT_ENABLED       -2   // plugin_token is not a plugin that is on
+#define PSDK_EXCHANGE_NO_PERMISSION     -3   // the user has not allowed this plugin to trade (its tab in the program)
+#define PSDK_EXCHANGE_NO_TRADE          -4   // the user's key has no trade: nothing can be read either
+#define PSDK_EXCHANGE_NO_PACKET_TRADE   -5   // the scan method is Packages and the key has no packet trade
+#define PSDK_EXCHANGE_NO_SERVER         -6   // the licence is not confirmed right now; if this lasts, the program turns plugins off
+#define PSDK_EXCHANGE_SWITCHED_OFF      -7   // the exchange is switched off for everyone for now
+#define PSDK_EXCHANGE_NOT_READY         -8   // its settings are not read yet, or cannot be read
+#define PSDK_EXCHANGE_HELD_BY_USER      -9   // the user pressed Stop: until he presses Start or allows the plugin again
+#define PSDK_EXCHANGE_NO_SESSION       -10   // Packages with no account signed in; a plugin never signs one in
+#define PSDK_EXCHANGE_SAFETY_STOP      -11   // a trade safety stop stands
+#define PSDK_EXCHANGE_GOLD_STOP        -12   // the gold fell below the user's trade minimum
+#define PSDK_EXCHANGE_LOBBY            -13   // Memory: the game is back in the lobby
+#define PSDK_EXCHANGE_TOO_SOON         -14   // after the last run a plugin started (5 s, in Memory mode a minute or more), after a
+                                             //   refused order or a click that failed for it (5 minutes for a new rule that would
+                                             //   place the same, and for a start with no other rule), or too many new rules
+#define PSDK_EXCHANGE_NO_RULE          -15   // no rule of this plugin is switched on
+#define PSDK_EXCHANGE_RULE_NOT_FOUND   -20   // no rule of this plugin has that id
+#define PSDK_EXCHANGE_RULE_COUNT       -21   // no room: 8 rules a plugin, 16 for all plugins, 30 with the user's own
+#define PSDK_EXCHANGE_RULE_KIND        -22   // not BUY or SELL, or another one than the rule has
+#define PSDK_EXCHANGE_RULE_ITEM        -23   // the exchange does not list it, both sides are the same, or it changed
+#define PSDK_EXCHANGE_RULE_AMOUNT      -24   // 1 to 999999
+#define PSDK_EXCHANGE_RULE_TOTAL       -25   // 1 to 999999999: a plugin's rule always has an end
+#define PSDK_EXCHANGE_RULE_PRICE       -26   // out of range, or no order can say it for this amount
+#define PSDK_EXCHANGE_PAIR_HELD        -27   // what stopped this plugin's last rule for the same order still stands ("buy A for B"
+                                             //   and "sell B for A" are the same): the game's refusals until tomorrow, an order the
+                                             //   user closed until he presses Start or allows the plugin again (which ends both); or
+                                             //   refusals on 16 pairs today. A start answers it when no rule can trade
+#define PSDK_EXCHANGE_FAILED           -30   // a fault in the program; nothing was changed
+
+#define PSDK_EXCHANGE_SELL 0   // of a rule
+#define PSDK_EXCHANGE_BUY  1
+#define PSDK_EXCHANGE_FLIP 2   // the user's rules only: buy, then sell what was bought
+
+#define PSDK_EXCHANGE_PRICE_EXACT  0   // price_micro
+#define PSDK_EXCHANGE_PRICE_MARKET 1   // the best competing price, moved by percent_micro (5000000 = +5%)
+
+#define PSDK_EXCHANGE_RUN_STOPPED 0
+#define PSDK_EXCHANGE_RUN_ON      1
+#define PSDK_EXCHANGE_RUN_WAITS   2   // the user's run, stopped until the licence is confirmed again. Plugins are off
+                                      //   meanwhile, so one sees this for a moment at the most
+
+#define PSDK_EXCHANGE_BY_NOBODY 0   // who started the run
+#define PSDK_EXCHANGE_BY_USER   1
+#define PSDK_EXCHANGE_BY_TRADE  2   // it runs together with trade
+#define PSDK_EXCHANGE_BY_PLUGIN 3
+
+#define PSDK_EXCHANGE_STOP_NONE            0   // no run ended since the program started, or one is on
+#define PSDK_EXCHANGE_STOP_USER            1
+#define PSDK_EXCHANGE_STOP_TRADE_ENDED     2
+#define PSDK_EXCHANGE_STOP_SAFETY_STOP     3
+#define PSDK_EXCHANGE_STOP_GOLD_STOP       4
+#define PSDK_EXCHANGE_STOP_LICENCE         5
+#define PSDK_EXCHANGE_STOP_MODE_CHANGED    6
+#define PSDK_EXCHANGE_STOP_LOBBY           7
+#define PSDK_EXCHANGE_STOP_RULES_OFF       8   // trade's run: the user's last rule was switched off
+#define PSDK_EXCHANGE_STOP_CONNECTION_LOST 9
+#define PSDK_EXCHANGE_STOP_FAILED         10
+#define PSDK_EXCHANGE_STOP_PLUGIN_ENDED   11   // the plugin stopped it, or none of its rules is left
+
+// Where a rule stands. From DONE on it has ended: get_exchange_rule still tells of a plugin's last 16.
+#define PSDK_EXCHANGE_RULE_OFF             0   // switched off
+#define PSDK_EXCHANGE_RULE_IDLE            1   // no run works on it
+#define PSDK_EXCHANGE_RULE_WORKING         2   // it is about to place an order
+#define PSDK_EXCHANGE_RULE_LISTED          3   // its order is open in the game
+#define PSDK_EXCHANGE_RULE_COLLECTING      4   // everything is traded; the last order waits to be collected
+#define PSDK_EXCHANGE_RULE_WAITING         5   // reason says for what
+#define PSDK_EXCHANGE_RULE_PAUSED          6   // the game refused it (three times, or once for want of the currency), or other
+                                               //   rules of the plugin for the same order before it had one of its own: until
+                                               //   tomorrow, or until the user presses Start
+#define PSDK_EXCHANGE_RULE_CLOSED_BY_HAND  7   // the user closed its order, or that of another rule of the plugin for the same
+                                               //   pair: until he presses Start. No change of the plugin's ends either
+#define PSDK_EXCHANGE_RULE_ELSEWHERE       8   // its last order is open on another account or in another league
+#define PSDK_EXCHANGE_RULE_DONE           20   // the total was traded
+#define PSDK_EXCHANGE_RULE_REMOVED        21   // remove_exchange_rule
+#define PSDK_EXCHANGE_RULE_REMOVED_BY_USER 22
+#define PSDK_EXCHANGE_RULE_NO_ROOM        23   // the user's own rules needed its place
+#define PSDK_EXCHANGE_RULE_WITHDRAWN      24   // the user took the permission back
+#define PSDK_EXCHANGE_RULE_PLUGIN_OFF     25   // the plugin was turned off, by the user or by the program
+
+// Why a rule or the whole run waits.
+#define PSDK_EXCHANGE_WHY_NONE              0
+#define PSDK_EXCHANGE_WHY_NOT_READY         1   // the session or the game is not ready
+#define PSDK_EXCHANGE_WHY_PURCHASE          2   // a purchase goes first
+#define PSDK_EXCHANGE_WHY_NOTHING_DUE       3
+#define PSDK_EXCHANGE_WHY_NO_SLOTS          4   // every order slot is taken, the user's reserve counted
+#define PSDK_EXCHANGE_WHY_GOLD_RESERVE      5
+#define PSDK_EXCHANGE_WHY_GOLD_DAILY        6
+#define PSDK_EXCHANGE_WHY_UNITS             7   // the day's limit; a plugin's rule: no order fits the few units left
+#define PSDK_EXCHANGE_WHY_NO_FEE            8
+#define PSDK_EXCHANGE_WHY_NO_MARKET         9   // nobody offers the pair; a plugin's exact price waits for a market too
+#define PSDK_EXCHANGE_WHY_CROSS_GUARD      10   // worse than the market by more than the user allows
+#define PSDK_EXCHANGE_WHY_PROTECTED        11   // what it pays with lies in a protected cell while trade runs
+#define PSDK_EXCHANGE_WHY_RATIO            12   // no order can say the price for this amount
+#define PSDK_EXCHANGE_WHY_NO_ROOM          13   // no free cell to collect into
+#define PSDK_EXCHANGE_WHY_STASH_FULL       14
+#define PSDK_EXCHANGE_WHY_NEXT_TRY         15   // the last try failed (game_code): it is tried again
+#define PSDK_EXCHANGE_WHY_PAUSED           16
+#define PSDK_EXCHANGE_WHY_NO_NPC           17   // no exchange NPC in the hideout
+#define PSDK_EXCHANGE_WHY_NOT_IN_HIDEOUT   18
+#define PSDK_EXCHANGE_WHY_BUSY             19   // a step is under way
+#define PSDK_EXCHANGE_WHY_FEE_OVERFLOW     20
+#define PSDK_EXCHANGE_WHY_UNPROVEN_ORDER   21   // an open order may be this rule's own
+#define PSDK_EXCHANGE_WHY_CLOSED_BY_HAND   22
+#define PSDK_EXCHANGE_WHY_FILL_UNKNOWN     23
+#define PSDK_EXCHANGE_WHY_FLIP_AMOUNT      24
+#define PSDK_EXCHANGE_WHY_NOT_COLLECTED    25
+#define PSDK_EXCHANGE_WHY_WINDOW_ENDING    26
+
+#define PSDK_EXCHANGE_ORDER_OPEN      0
+#define PSDK_EXCHANGE_ORDER_FILLED    1
+#define PSDK_EXCHANGE_ORDER_CLOSED    3
+#define PSDK_EXCHANGE_ORDER_COLLECTED 4   // partly: something of it is left
+
+#define PSDK_EXCHANGE_OWNER_BY_HAND      0   // placed in the game
+#define PSDK_EXCHANGE_OWNER_USER         1   // a rule of the user's
+#define PSDK_EXCHANGE_OWNER_OWN          2   // a rule of this plugin
+#define PSDK_EXCHANGE_OWNER_OTHER_PLUGIN 3
+#define PSDK_EXCHANGE_OWNER_REMOVED_RULE 4   // its rule is gone, whoever's it was
+
+// The exchange as this plugin sees it (HostAbi::get_exchange_status). Standalone struct owned by the plugin: the host
+// fills only what size_bytes covers (at least through can_start), writes the number of bytes it filled back into
+// size_bytes and leaves the rest untouched; fields are only ever appended.
+typedef struct ExchangeStatusAbi {
+    uint32_t size_bytes;           // sizeof(ExchangeStatusAbi) as the plugin was built
+    int32_t  available;            // PSDK_EXCHANGE_OK, or why nothing can be read: every field from run_state on is 0 then
+    int32_t  can_start;            // what start_exchange would answer now
+    int32_t  permission;           // 1: the user allows this plugin to trade. Read only: no call sets it
+    int32_t  held_by_user;         // 1: his Stop holds against plugins
+    int32_t  own_run;              // 1: this plugin asked for a run and still wants it
+    int32_t  own_rules;            // rules of this plugin now
+    int32_t  max_own_rules;
+    int32_t  run_state;            // PSDK_EXCHANGE_RUN_*
+    int32_t  started_by;           // PSDK_EXCHANGE_BY_*
+    int32_t  last_stop;            // PSDK_EXCHANGE_STOP_*
+    int32_t  reason;               // PSDK_EXCHANGE_WHY_*: what the run waits for
+    int32_t  packages_mode;        // 1: the scan method is Packages, 0: Memory
+    int32_t  orders_known;         // 1: the game's order list was read in this session
+    int32_t  slots;                // order slots of the account; 0 while unknown
+    int32_t  slots_free;           // of them, less the orders and the user's reserve; -1 while unknown
+    uint64_t gold_today;           // gold the exchange spent today
+    int64_t  gold;                 // the character's; -1 while unknown
+    uint64_t revision;             // moves when anything the exchange functions answer changes, within a quarter of a second
+    char     plugins[128];         // the plugins that asked for the run, by name, UTF-8
+    char     state_text[256];      // what the exchange does now, in the program's language, as its page says it
+    char     last_stop_text[256];  // why the last run ended, in the program's language; "" when that was asked for. Both
+                                   //   are "" for a moment after the plugin's first call
+} ExchangeStatusAbi;               // 728 bytes
+
+// One order of the exchange (HostAbi::enumerate_exchange_orders). The host sets size_bytes to its own sizeof; read a
+// field only when it lies wholly within it. Strings live until the visitor returns.
+typedef struct ExchangeOrderAbi {
+    uint32_t    size_bytes;
+    uint32_t    order_id;          // the game's, for this session only: placed_at and the items name an order for good
+    uint64_t    placed_at;         // unix seconds, the game server's clock
+    uint32_t    selling;           // HASH32
+    uint32_t    buying;
+    const char* selling_name;      // English; "" when the item table does not know it
+    const char* buying_name;
+    uint32_t    selling_total;     // what it was placed with
+    uint32_t    selling_left;      // of it, neither sold nor collected
+    uint32_t    buying_total;      // what it asks for all of it
+    uint32_t    buying_received;   // received and not collected yet
+    uint32_t    ratio_buying;      // the order's price: ratio_buying for ratio_selling
+    uint32_t    ratio_selling;
+    uint32_t    market_buying;     // the market's when the game last sent the order; 0 : 0 for none
+    uint32_t    market_selling;
+    uint64_t    gold;              // the fee it cost; 0 when the game did not say
+    int32_t     state;             // PSDK_EXCHANGE_ORDER_*
+    int32_t     owner;             // PSDK_EXCHANGE_OWNER_*
+    uint32_t    rule_id;           // the rule that placed it; 0 for an order by hand
+    int32_t     in_league;         // 0: it rests in another league and only waits here
+} ExchangeOrderAbi;                // 96 bytes
+typedef int32_t (*PsdkExchangeOrderVisitorFn)(const ExchangeOrderAbi* order, void* userdata);
+
+// One rule of the exchange (HostAbi::enumerate_exchange_rules, get_exchange_rule), the user's or this plugin's.
+// size_bytes as in ExchangeOrderAbi for the visitor and as in ExchangeStatusAbi for get_exchange_rule.
+typedef struct ExchangeRuleAbi {
+    uint32_t    size_bytes;
+    uint32_t    rule_id;
+    int32_t     owner;             // PSDK_EXCHANGE_OWNER_USER or _OWN
+    int32_t     kind;              // PSDK_EXCHANGE_SELL, BUY or FLIP
+    int32_t     enabled;
+    int32_t     state;             // PSDK_EXCHANGE_RULE_*
+    int32_t     reason;            // PSDK_EXCHANGE_WHY_*, with WAITING, PAUSED and CLOSED_BY_HAND
+    int32_t     game_code;         // with NEXT_TRY: the game's error (605 and up) or the program's own (below 600)
+    uint32_t    item;              // HASH32
+    uint32_t    for_item;
+    const char* item_name;         // English; valid while the program runs
+    const char* for_item_name;
+    const char* name;              // the user's name for a rule of his, until the visitor returns; "" for a plugin's
+    uint32_t    amount;            // units of item in one order
+    int32_t     price_mode;        // PSDK_EXCHANGE_PRICE_*
+    int64_t     price_micro;       // EXACT: for_item per 1 item
+    int64_t     percent_micro;     // MARKET
+    int64_t     min_micro;         // MARKET: never below / above; 0 = no bound
+    int64_t     max_micro;
+    uint64_t    total;             // units it may trade in all; 0 for a rule of the user's
+    uint64_t    counted;           // of them: traded, or asked by its open order
+    uint64_t    traded;
+    uint64_t    units_today;       // traded or asked today
+    uint32_t    limit_per_day;     // the user's rules; 0 = none
+    uint32_t    reserved;          // 0
+} ExchangeRuleAbi;                 // 144 bytes
+typedef int32_t (*PsdkExchangeRuleVisitorFn)(const ExchangeRuleAbi* rule, void* userdata);
+
+// What add_exchange_rule and update_exchange_rule take. The host reads only what size_bytes covers (at least through
+// max_micro); a later field it does not find is 0. A host older than the plugin's headers answers BAD_ARGUMENT when a
+// field it does not know is not 0: a limit it cannot keep is never dropped in silence.
+typedef struct ExchangeRuleRequestAbi {
+    uint32_t size_bytes;           // sizeof(ExchangeRuleRequestAbi) as the plugin was built
+    int32_t  kind;                 // PSDK_EXCHANGE_BUY or _SELL
+    uint32_t item;                 // HASH32 (find_exchange_item)
+    uint32_t for_item;             // what it is paid with, or sold for
+    uint32_t amount;               // units of item in one order, 1 to 999999
+    int32_t  enabled;              // 0: it waits, switched off
+    uint64_t total;                // REQUIRED: units of item in all, 1 to 999999999; then the rule is done and gone
+    int32_t  price_mode;           // PSDK_EXCHANGE_PRICE_*
+    int32_t  reserved;             // 0
+    int64_t  price_micro;          // EXACT: for_item per 1 item, above 0
+    int64_t  percent_micro;        // MARKET: -99.999999% to +1000%
+    int64_t  min_micro;            // MARKET: bounds of the price it may reach; 0 = none. A plugin should always set
+    int64_t  max_micro;            //   the one that protects the user: max for a BUY, min for a SELL
+} ExchangeRuleRequestAbi;          // 72 bytes
 
 // The root table handed to every plugin. version must equal PLUGIN_SDK_VERSION. Everything below
 // d3d_device is an APPEND-ONLY tail: add new host functions at its end, never in the middle.
@@ -1577,8 +1811,9 @@ typedef struct HostAbi {
 
     // 1 while host automation drives the game's input, else 0 (desktop 365+): the crafting automation
     // (it also suppresses plugin inventory scans meanwhile), memory-mode trade and Manual Buy, the
-    // auto-stash trip / dump / refill, trade recovery and the lobby auto-login. A plugin that drives
-    // input should hold still while it is 1.
+    // auto-stash trip / dump / refill, trade recovery, the lobby auto-login and the Currency Exchange's clicks in
+    // Memory mode (1 only during each input of an order, not between two of them; ExchangeStatusAbi says whether a run
+    // is on). A plugin that drives input should hold still while it is 1.
     int32_t (*get_host_automation_active)(void);
 
     // An informational window (InfoWindowDescAbi), from DrawUI only, render thread. Desktop 366+.
@@ -1702,6 +1937,65 @@ typedef struct HostAbi {
     // does not trust); -2 as read_item_listing. A faulting cb ends the walk; the visits before it are
     // counted.
     int32_t (*enumerate_unveil_options)(PsdkUnveilOptionVisitorFn cb, void* userdata);
+
+    // Which prices lookup_price answers from (desktop 429+): returns their source (PSDK_PRICE_SOURCE_*) and
+    // writes their league into league (may be NULL): the exact name the source gives it, UTF-8, such as
+    // "HC Conquerors of Wraeclast", at most 128 bytes and the NUL; "" while no league is known or when it
+    // does not fit. The source can differ from the one selected in the program: when that site does not
+    // answer, the other one's prices are loaded. While nothing is loaded (PriceStatusAbi::loaded) both are
+    // the selected ones. Any change moves get_prices_revision. Any thread.
+    int32_t (*get_prices_origin)(char* league, int32_t league_size);
+
+    // The program's Currency Exchange (desktop 430+, down to stop_exchange). Any thread; the answers come from the
+    // program's last look at the exchange, at most a quarter of a second old, and what a call changes is done by the
+    // program's next one. plugin_token as in OverlayServiceAbi. PSDK_EXCHANGE_* in every answer.
+    //
+    // READING needs a key with trade (NO_TRADE otherwise) and nothing else. TRADING needs the user's permission for this
+    // plugin, a switch in the plugin's tab that is off until he sets it (ExchangeStatusAbi::permission; NO_PERMISSION)
+    // and shows there once the plugin called one of these functions with its token.
+    // His options hold for every rule and no call changes one: the gold reserve and the daily gold limit, the guard
+    // against a price far from the market, stash tabs, reserved slots; and protected cells while trade runs. In a run
+    // alone the game may take the payment from a protected cell, as with his own rules.
+    //
+    // get_exchange_status: fills out (set out->size_bytes first). Returns out->available, or BAD_ARGUMENT.
+    int32_t (*get_exchange_status)(void* plugin_token, ExchangeStatusAbi* out);
+    // enumerate_exchange_orders: the account's orders as the game listed them last, those of other rules and by hand
+    // too. enumerate_exchange_rules: the user's rules, then this plugin's own; never another plugin's. *revision (may be
+    // NULL) is ExchangeStatusAbi::revision of this answer. cb may be NULL to count; cb returns 0 to stop; a faulting cb
+    // ends the walk and the visits before it are counted.
+    int32_t (*enumerate_exchange_orders)(void* plugin_token, PsdkExchangeOrderVisitorFn cb, void* userdata, uint64_t* revision);
+    int32_t (*enumerate_exchange_rules)(void* plugin_token, PsdkExchangeRuleVisitorFn cb, void* userdata, uint64_t* revision);
+    // get_exchange_rule: one rule of this plugin by its id (set out->size_bytes first), also after it ended: state says
+    // how, and total less counted is what it left undone. RULE_NOT_FOUND once 16 later ones ended, and after a restart
+    // of the program; a plugin turned off and on is still answered.
+    int32_t (*get_exchange_rule)(void* plugin_token, uint32_t rule_id, ExchangeRuleAbi* out);
+    // find_exchange_item: the HASH32 of an item the exchange lists, by its metadata path (an item's own:
+    // "Metadata/Items/Currency/CurrencyRerollRare") or by its name, in English or as another game language shows it.
+    // OK, RULE_ITEM when the exchange lists none, BAD_ARGUMENT. Any plugin may ask, with any key.
+    int32_t (*find_exchange_item)(const char* path_or_name, uint32_t* hash);
+    // add_exchange_rule: a rule of this plugin's own; its id into rule_id. It acts in every run of the user's or of
+    // trade's, and in a run this plugin starts. It lives in memory: it ends when its total is traded, when the plugin
+    // removes it, is turned off, faults or is unloaded, when the user removes it or takes the permission back, and with
+    // the program. The program turns plugins off by itself while it cannot confirm the licence, a longer loss of the
+    // connection included. An order the rule left open then stays in the game as the order of a removed rule: nothing
+    // closes it, and a later run of the exchange collects it.
+    // Its price needs a market: while nobody else offers the pair, the rule waits (WHY_NO_MARKET), an exact price too.
+    int32_t (*add_exchange_rule)(void* plugin_token, const ExchangeRuleRequestAbi* request, uint32_t* rule_id);
+    // update_exchange_rule: price, amount, total and the switch of a rule of this plugin; its kind and items stay
+    // (RULE_KIND, RULE_ITEM). Changes reach a run every two seconds at the most; the switch turned off, a lower total or
+    // amount and a tighter price at once, or within a second when the plugin does it all the time (so does
+    // remove_exchange_rule). No change ends a pause or a close by hand.
+    int32_t (*update_exchange_rule)(void* plugin_token, uint32_t rule_id, const ExchangeRuleRequestAbi* request);
+    int32_t (*remove_exchange_rule)(void* plugin_token, uint32_t rule_id);
+    // start_exchange: asks for a run. OK when one is on (this plugin's rules act in it, and the wish outlives trade's) or
+    // begins within a quarter of a second, or the reason why none can: every check of the program's own Start button,
+    // and in Packages mode an account that is signed in already. A run of a plugin's works on the rules of the plugins
+    // that asked, not on the user's. It ends with stop_exchange, with the last switched-on rule (as soon as what was
+    // collected is in the stash), with the user's Stop (HELD_BY_USER from then on) or for the reason in last_stop, and
+    // then the plugin may ask again.
+    int32_t (*start_exchange)(void* plugin_token);
+    // stop_exchange: this plugin wants no run any more. A run of the user's or of trade's goes on, with its rules in it.
+    int32_t (*stop_exchange)(void* plugin_token);
 } HostAbi;
 
 #ifdef __cplusplus

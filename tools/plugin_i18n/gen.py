@@ -36,9 +36,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(os.environ.get('POEFIXER_REPO_ROOT') or Path(__file__).resolve().parents[2])
-# The program's UI languages in its selector order: a copy of kProgramLanguages in
-# POEFixer/core/Languages.h (test_gen.py compares the two), so gen.py needs no host file and works in
-# a published plugin repository.
+# A copy of kProgramLanguages in POEFixer/core/Languages.h, in its selector order (test_gen.py compares the two): gen.py
+# also runs in a published plugin repository, which has no host file.
 PROGRAM_CODES = ('en', 'pt_BR', 'ru', 'th', 'de', 'fr', 'es', 'ja', 'ko', 'zh_TW')
 LANGUAGES_H = 'POEFixer/core/Languages.h'
 HEADER_NAME = 'lang_en.generated.h'
@@ -433,8 +432,7 @@ def gate(plugin_dir, codes, failures):
         if key not in english_map and (rel, line, key) not in reported:
             reported.add((rel, line, key))
             failures.add(name, '%s:%d: %s("%s"): the key is not in lang/en.json' % (rel, line, function, key))
-    # Every English key is used: named by a Tr / TrF / TrId / Key literal, or built at run time under
-    # a listed prefix.
+    # Every English key is named by a Tr / TrF / TrId / Key literal, or built at run time under a listed prefix.
     used = {key for _, _, _, key, _ in calls}
     prefixes = dynamic_prefixes(lang, name, english_map, failures)
     for key, _ in english:
