@@ -3335,7 +3335,7 @@ enum class ExchangeResult : int32_t {
     RuleAmount    = PSDK_EXCHANGE_RULE_AMOUNT,
     RuleTotal     = PSDK_EXCHANGE_RULE_TOTAL,
     RulePrice     = PSDK_EXCHANGE_RULE_PRICE,
-    PairHeld      = PSDK_EXCHANGE_PAIR_HELD,        // the game's refusals or his Close of an order: wait for tomorrow or for him
+    PairHeld      = PSDK_EXCHANGE_PAIR_HELD,        // the game's refusals, or an order he ended (closed, or collected before the program saw how it ended): wait for tomorrow or for him
     Failed        = PSDK_EXCHANGE_FAILED,
     Unsupported   = -100,                           // a host older than desktop 430
 };
@@ -3366,7 +3366,7 @@ inline const char* Describe(ExchangeResult result) {
         case ExchangeResult::RuleAmount:    return "An order takes 1 to 999999 units.";
         case ExchangeResult::RuleTotal:     return "A rule needs a total of 1 to 999999999 units.";
         case ExchangeResult::RulePrice:     return "The price is out of range, or no order of this size can say it.";
-        case ExchangeResult::PairHeld:      return "The game refused orders of these two items, or you closed one. It waits until tomorrow, until you start the exchange yourself, or until you allow the plugin again.";
+        case ExchangeResult::PairHeld:      return "The game refused orders of these two items, or one was closed or collected by you or by another program. A refusal ends tomorrow; both end when you start the exchange yourself or allow the plugin again.";
         case ExchangeResult::Failed:        return "The program could not do it.";
         case ExchangeResult::Unsupported:   return "This needs POE2Fixer 430 or newer.";
     }
@@ -3383,7 +3383,7 @@ inline const char* ExchangeStateText(int32_t state) {
         case PSDK_EXCHANGE_RULE_COLLECTING:      return "all traded, the last order waits to be collected";
         case PSDK_EXCHANGE_RULE_WAITING:         return "waiting";
         case PSDK_EXCHANGE_RULE_PAUSED:          return "refused by the game, paused until tomorrow";
-        case PSDK_EXCHANGE_RULE_CLOSED_BY_HAND:  return "its order was closed by hand";
+        case PSDK_EXCHANGE_RULE_CLOSED_BY_HAND:  return "its order was closed or collected by hand";
         case PSDK_EXCHANGE_RULE_ELSEWHERE:       return "its order is open on another account or in another league";
         case PSDK_EXCHANGE_RULE_DONE:            return "done";
         case PSDK_EXCHANGE_RULE_REMOVED:         return "removed";
@@ -3417,7 +3417,7 @@ inline const char* ExchangeReasonText(int32_t reason) {
         case PSDK_EXCHANGE_WHY_BUSY:           return "a step is under way";
         case PSDK_EXCHANGE_WHY_FEE_OVERFLOW:   return "the fee is more than the game can take";
         case PSDK_EXCHANGE_WHY_UNPROVEN_ORDER: return "an open order may be its own";
-        case PSDK_EXCHANGE_WHY_CLOSED_BY_HAND: return "its order was closed by hand";
+        case PSDK_EXCHANGE_WHY_CLOSED_BY_HAND: return "its order was closed or collected by hand";
         case PSDK_EXCHANGE_WHY_FILL_UNKNOWN:   return "nobody saw what its order traded";
         case PSDK_EXCHANGE_WHY_FLIP_AMOUNT:    return "the sale would ask too much for so few units";
         case PSDK_EXCHANGE_WHY_NOT_COLLECTED:  return "what it sells is still in an order";

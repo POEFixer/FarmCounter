@@ -1402,7 +1402,10 @@ typedef struct ItemListingAbi {
 #define PSDK_EXCHANGE_PAIR_HELD        -27   // what stopped this plugin's last rule for the same order still stands ("buy A for B"
                                              //   and "sell B for A" are the same): the game's refusals until tomorrow, an order the
                                              //   user closed until he presses Start or allows the plugin again (which ends both); or
-                                             //   refusals on 16 pairs today. A start answers it when no rule can trade
+                                             //   refusals on 16 pairs today. A start answers it when no rule can trade. From desktop
+                                             //   431 an order that is gone from the game, or first seen collected, before the program
+                                             //   saw how it ended counts as closed by him: he or another program took it. One that was
+                                             //   seen filled does not, whoever collects it. His stops outlive a restart of the program
 #define PSDK_EXCHANGE_FAILED           -30   // a fault in the program; nothing was changed
 
 #define PSDK_EXCHANGE_SELL 0   // of a rule
@@ -1445,8 +1448,9 @@ typedef struct ItemListingAbi {
 #define PSDK_EXCHANGE_RULE_PAUSED          6   // the game refused it (three times, or once for want of the currency), or other
                                                //   rules of the plugin for the same order before it had one of its own: until
                                                //   tomorrow, or until the user presses Start
-#define PSDK_EXCHANGE_RULE_CLOSED_BY_HAND  7   // the user closed its order, or that of another rule of the plugin for the same
-                                               //   pair: until he presses Start. No change of the plugin's ends either
+#define PSDK_EXCHANGE_RULE_CLOSED_BY_HAND  7   // the user closed its order or that of another rule of the plugin for the same pair,
+                                               //   or (from desktop 431) it was collected before the program saw how it ended: until
+                                               //   he presses Start. No change of the plugin's ends PAUSED or this
 #define PSDK_EXCHANGE_RULE_ELSEWHERE       8   // its last order is open on another account or in another league
 #define PSDK_EXCHANGE_RULE_DONE           20   // the total was traded
 #define PSDK_EXCHANGE_RULE_REMOVED        21   // remove_exchange_rule
@@ -1978,7 +1982,9 @@ typedef struct HostAbi {
     // removes it, is turned off, faults or is unloaded, when the user removes it or takes the permission back, and with
     // the program. The program turns plugins off by itself while it cannot confirm the licence, a longer loss of the
     // connection included. An order the rule left open then stays in the game as the order of a removed rule: nothing
-    // closes it, and a later run of the exchange collects it.
+    // closes it, and a later run of the exchange collects it. When the user closes such an order, or it is collected before
+    // the program saw how it ended, no rule of the plugin places it again either (PAIR_HELD), also after a restart of the
+    // program (desktop 431+).
     // Its price needs a market: while nobody else offers the pair, the rule waits (WHY_NO_MARKET), an exact price too.
     int32_t (*add_exchange_rule)(void* plugin_token, const ExchangeRuleRequestAbi* request, uint32_t* rule_id);
     // update_exchange_rule: price, amount, total and the switch of a rule of this plugin; its kind and items stay
