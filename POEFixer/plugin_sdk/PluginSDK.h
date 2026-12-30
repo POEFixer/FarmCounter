@@ -602,7 +602,7 @@ struct Mods {
 };
 
 struct Stats {
-    int  CurrentWeaponIndex = 0;
+    int  CurrentWeaponIndex = 0;   // 0-based: see ActiveWeaponSet
     bool IsShapeshifted = false;
     bool Valid = false;
 
@@ -612,6 +612,12 @@ struct Stats {
         s.IsShapeshifted     = a.is_shapeshifted != 0;
         s.Valid              = a.valid != 0;
         return s;
+    }
+
+    // The weapon set in use, as the game numbers them: 1, 2 or 3; 0 = not known. Set 1 is worn in the inventories 3
+    // and 4, set 2 in 15 and 16. The game also changes the set by itself, for a skill bound to the other one.
+    int ActiveWeaponSet() const {
+        return Valid && CurrentWeaponIndex >= 0 && CurrentWeaponIndex <= 2 ? CurrentWeaponIndex + 1 : 0;
     }
 };
 
@@ -788,6 +794,11 @@ struct Mod {
     float Value0 = 0.f;
     float Value1 = 0.f;
     ModKind Kind = ModKind::Implicit;
+    // Every rolled value (at most 8) and the stat keys, StatKeys[i] that of Values[i], from
+    // InventoryService::ReadItemMods on a host that has them (HasAllModValues, desktop 438+); empty otherwise. StatKeys
+    // can be shorter than Values: the host finds the keys of a mod's first four stats only.
+    std::vector<int32_t>     Values;
+    std::vector<std::string> StatKeys;
 
     static Mod FromAbi(const ModAbi& a, ModKind kind, const HostAbi* abi) {
         Mod m;
@@ -800,6 +811,27 @@ struct Mod {
         m.AffixName      = FetchString(a.affix_name_addr, abi);
         m.Id             = FetchString(a.id_addr, abi);
         m.Hash32         = a.hash32;
+        return m;
+    }
+
+    // The same mod with all its values. The fields an older host gives read as they do there: a mod without a stat
+    // key has its Id as Name and StatKey.
+    static Mod FromAbi(const ItemModExAbi& a) {
+        Mod m;
+        const auto text = [](const char* s) { return s ? std::string(s) : std::string(); };
+        const auto count = [](int32_t n) { return static_cast<size_t>(n < 0 ? 0 : (n > 8 ? 8 : n)); };
+        static_assert(sizeof(a.values) / sizeof(a.values[0]) == 8 && sizeof(a.stat_keys) / sizeof(a.stat_keys[0]) == 8);
+        m.GenerationType = a.generation_type;
+        m.Hash32         = a.hash32;
+        m.Kind           = static_cast<ModKind>(a.kind);
+        m.Id             = text(a.id);
+        m.AffixName      = text(a.affix_name);
+        m.Values.assign(a.values, a.values + count(a.value_count));
+        for (size_t i = 0; i < count(a.stat_key_count); ++i) m.StatKeys.push_back(text(a.stat_keys[i]));
+        if (m.Values.size() > 0) m.Value0 = static_cast<float>(m.Values[0]);
+        if (m.Values.size() > 1) m.Value1 = static_cast<float>(m.Values[1]);
+        m.Name    = m.StatKeys.empty() ? m.Id : m.StatKeys.front();
+        m.StatKey = m.Name;
         return m;
     }
 };
@@ -822,6 +854,17 @@ struct ItemMods {
     std::vector<Mod> HellscapeMods;
     std::vector<Mod> CrucibleMods;
     bool Valid = false;
+
+    void Add(Mod mod) {   // to the list of its Kind
+        switch (mod.Kind) {
+            case ModKind::Implicit:  ImplicitMods.push_back(std::move(mod));  break;
+            case ModKind::Explicit:  ExplicitMods.push_back(std::move(mod));  break;
+            case ModKind::Enchant:   EnchantMods.push_back(std::move(mod));   break;
+            case ModKind::Hellscape: HellscapeMods.push_back(std::move(mod)); break;
+            case ModKind::Crucible:  CrucibleMods.push_back(std::move(mod));  break;
+            default: break;
+        }
+    }
 };
 
 // One monster modifier (ComponentsService::EnumerateMonsterMods). Match on Id (most stable),
@@ -1083,6 +1126,13 @@ enum class UiMatchKind : int32_t {
     ControlName       = PSDK_UI_MATCH_CONTROL_NAME,         // control name == text
     ControlNamePrefix = PSDK_UI_MATCH_CONTROL_NAME_PREFIX,  // control name starts with text
     StringId          = PSDK_UI_MATCH_STRING_ID,            // localized display text == text
+};
+
+// What the game's tooltip belongs to (UiService::ReadGameTooltip, PSDK_TOOLTIP_*).
+enum class TooltipKind : int32_t {
+    Other   = PSDK_TOOLTIP_OTHER,     // a skill's support socket, a buff, a button: Element only
+    Item    = PSDK_TOOLTIP_ITEM,      // ItemEntity
+    Passive = PSDK_TOOLTIP_PASSIVE,   // PassiveId, PassiveName
 };
 
 // OverlayService::SetEntityScanFlags bits (PSDK_SCAN_*), OR-combined.
@@ -1347,6 +1397,17 @@ inline bool IsMerchantTabInventoryId(int inventoryId) {
            inventoryId < PSDK_INVENTORY_ID_MERCHANT_TAB_FIRST + PSDK_INVENTORY_ID_MERCHANT_TAB_COUNT;
 }
 
+// The character's own equipment, by the inventory ids of the current game: body armour 2, weapon set 1 in 3 and 4,
+// helmet 5, amulet 6, rings 7 and 8, gloves 9, boots 10, belt 11, flasks and charms 12, weapon set 2 in 15 and 16, the
+// jewels in the passive tree 24. Scan(-1) never reads their items unless they are asked for by id
+// (InventoryService::ScanEquipment).
+inline constexpr int kEquipmentInventoryIds[] = { 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 24 };
+inline constexpr bool IsEquipmentInventoryId(int inventoryId) {
+    for (const int id : kEquipmentInventoryIds)
+        if (id == inventoryId) return true;
+    return false;
+}
+
 // Per-entity component addresses (0 = absent). Pass a non-zero member to the
 // matching ComponentsService::Read* call; HasX() are convenience checks.
 struct ComponentAddresses {
@@ -1560,6 +1621,44 @@ inline Snapshot Snapshot::FromAbi(const SnapshotAbi& a, const HostAbi* abi,
     return s;
 }
 
+// One passive the character has (GameService::ReadCharacterBuild).
+struct CharacterPassive {
+    int  Id = 0;               // PassiveSkills.dat graph id: Path of Building's node id
+    int  WeaponSet = 0;        // 0: both sets; 1-3: taken with the points of that weapon set
+    int  ChoiceId = 0;         // the option picked on it (an attribute, an ascendancy choice, a quest reward), a
+                               // graph id too; 0 = none
+    bool IsJewelSocket = false;
+    bool IsGranted = false;    // given by an item (an anoint, a jewel), not taken with a point
+
+    // Reads a field only when the host's struct holds it whole (its size_bytes).
+    static CharacterPassive FromAbi(const CharacterPassiveAbi& a) {
+        CharacterPassive p;
+        const size_t hostBytes = a.size_bytes;
+        if (hostBytes >= offsetof(CharacterPassiveAbi, id) + sizeof(a.id)) p.Id = a.id;
+        if (hostBytes >= offsetof(CharacterPassiveAbi, weapon_set) + sizeof(a.weapon_set)) p.WeaponSet = a.weapon_set;
+        if (hostBytes >= offsetof(CharacterPassiveAbi, choice_id) + sizeof(a.choice_id)) p.ChoiceId = a.choice_id;
+        if (hostBytes >= offsetof(CharacterPassiveAbi, flags) + sizeof(a.flags)) {
+            p.IsJewelSocket = (a.flags & PSDK_PASSIVE_JEWEL_SOCKET) != 0;
+            p.IsGranted     = (a.flags & PSDK_PASSIVE_GRANTED) != 0;
+        }
+        return p;
+    }
+};
+
+// The character's class, ascendancy, level and passives. Supported == false on a host older than this call.
+// Status: n >= 0 passives (0: a character without any); -1 no character in game, or unreadable at this
+// moment (also the value on an older host); -2 the host cannot read game memory now: ask again later.
+struct CharacterBuild {
+    bool Supported = false;
+    int  Status = -1;
+    int  ClassId = -1;         // Characters.dat IntegerId: 0 Marauder, 1 Witch, 2 Ranger, 3 Duelist, 4 Shadow,
+                               // 5 Templar, 6 Warrior, 7 Sorceress, 8 Huntress, 9 Mercenary, 10 Monk, 11 Druid
+    int  AscendancyId = 0;     // the ascendancy's number within the class (Ascendancy.dat ClassNo), 0 = none;
+                               // Witch: 3 = Lich, 6 = Abyssal Lich
+    int  Level = 0;
+    std::vector<CharacterPassive> Passives;   // by Id
+};
+
 struct ScreenSize {
     float Width = 0;
     float Height = 0;
@@ -1745,6 +1844,37 @@ public:
     // False on a host older than this call.
     bool IsHostAutomationActive() const {
         return HasHostAutomationFlag() && m_host->get_host_automation_active() != 0;
+    }
+
+    // Desktop 438+: the character's class and passives, read from the game on each call.
+
+    bool HasCharacterBuild() const {
+        return m_host && m_host->size_bytes >= offsetof(HostAbi, enumerate_character_passives) +
+                   sizeof(m_host->enumerate_character_passives) && m_host->enumerate_character_passives;
+    }
+
+    // The passives the character has now, whether the tree is open or not (see CharacterBuild). Ask about twice
+    // a second, not every frame. Two things are not in the list: the class's start, and the expansion passives
+    // the game allocates by itself.
+    CharacterBuild ReadCharacterBuild() const {
+        CharacterBuild result;
+        if (!HasCharacterBuild()) return result;
+        result.Supported = true;
+        CharacterBuildAbi build{};
+        build.size_bytes = static_cast<uint32_t>(sizeof(build));
+        result.Status = m_host->enumerate_character_passives(&build,
+            [](const CharacterPassiveAbi* p, void* ud) -> int32_t {
+                if (p) static_cast<std::vector<CharacterPassive>*>(ud)->push_back(CharacterPassive::FromAbi(*p));
+                return 1;
+            }, &result.Passives);
+        if (result.Status < 0) {
+            result.Passives.clear();
+            return result;
+        }
+        result.ClassId      = build.class_id;
+        result.AscendancyId = build.ascendancy_id;
+        result.Level        = build.level;
+        return result;
     }
 };
 
@@ -2291,6 +2421,67 @@ struct UnveilOptionList {
     std::vector<UnveilOption> Options;
 };
 
+// What stands in one socket of an item (InventoryService::ReadItemDetails): a rune, a soul core or a jewel; in a skill
+// gem's socket a support gem or another skill gem.
+struct SocketedItem {
+    int         Socket = 0;   // 0-based; empty sockets are left out
+    uintptr_t   Entity = 0;   // its own entity: ReadItemDetails and ReadItemMods take it
+    std::string Path;         // its metadata path; compare case-insensitively
+    std::string Name;         // its base type in the game's language, UTF-8
+
+    static SocketedItem FromAbi(const SocketedItemAbi& a) {
+        SocketedItem s;
+        s.Socket = a.socket;
+        s.Entity = a.entity;
+        s.Path   = a.path ? a.path : "";
+        s.Name   = a.name ? a.name : "";
+        return s;
+    }
+};
+
+// An item's quality, sockets and gem level. Supported == false on a host older than this call. Status: 1 read whole;
+// -1 unreadable (no item at the address, or the game is updating it; also the value on an older host); -2 the host
+// cannot read game memory now: ask again later. The other fields are filled only with Status 1.
+struct ItemDetails {
+    bool Supported = false;
+    int  Status = -1;
+    bool HasQuality = false;   // the item states a quality of its own (0 % included). Amulets, rings and belts do not:
+                               // theirs is not known, which is not 0 %
+    int  Quality = -1;         // percent; -1 without HasQuality
+    bool HasSockets = false;   // the item can have sockets (SocketCount may be 0)
+    int  SocketCount = 0;      // empty sockets included
+    int  GemLevel = 0;         // a gem's own level (1-40), without what gear and passives add; 0 = no gem; -1 = a gem
+                               // whose level is not known
+    std::vector<SocketedItem> Socketed;   // the filled sockets, in socket order
+};
+
+// A gem and what stands in its sockets.
+struct GemInfo {
+    uintptr_t   Entity = 0;        // changes whenever the game re-sends the gem
+    std::string Path;              // metadata path; compare case-insensitively
+    std::string Name;              // in the game's language, UTF-8
+    int         Level = -1;        // the gem's own level (1-40), without what gear and passives add; -1 = not known
+    int         Quality = -1;      // percent; -1 = not known
+    int         SocketCount = 0;   // empty sockets included
+    int         Socket = -1;       // the socket it stands in; -1 for a gem that is not in another one
+    std::vector<GemInfo> Sockets;  // its supports; or a skill gem, with supports of its own
+};
+
+// One of the character's skill gems (InventoryService::ReadSkillGems).
+struct SkillGem : GemInfo {
+    bool Ascendancy = false;   // a skill of the ascendancy, not a gem the player put in
+    int  Slot = 0;             // its place among those, 0-based
+};
+
+// Supported == false on a host older than this call. Status: n >= 0 gems (Gems holds them, the ascendancy's last);
+// -1 unreadable now, or no character in the game (also the value on an older host); -2 the host cannot read game memory
+// now. Never a part of the gems: with a negative Status the list is empty, ask again later.
+struct SkillGemList {
+    bool Supported = false;
+    int  Status = -1;
+    std::vector<SkillGem> Gems;
+};
+
 // Inventories, their items, and item-detail lookups. Reached as ctx()->Inventory.
 class InventoryService {
     const InventoryServiceAbi* m_abi = nullptr;
@@ -2312,6 +2503,15 @@ public:
     // replace each other (those keep one pending scan request).
     void ScanMerchantTabs() const {
         Scan(PSDK_INVENTORY_ID_MERCHANT_TAB_FIRST);
+        Scan(-1);
+    }
+
+    // Asks for the items of everything the character wears (kEquipmentInventoryIds): each id, then a full scan, which
+    // reads them all in one pass. A frame or two later take each one with ReadSnapshot. Every call costs the host a
+    // walk of the game's UI: once a second at most, and better only when something changed. A host before desktop 426
+    // keeps one pending request and reads no gear for this call: there Scan one id and read it before the next.
+    void ScanEquipment() const {
+        for (const int id : kEquipmentInventoryIds) Scan(id);
         Scan(-1);
     }
 
@@ -2421,6 +2621,14 @@ public:
         });
     }
 
+    // Whether ReadItemMods fills Mod::Values and Mod::StatKeys (desktop 438+).
+    bool HasAllModValues() const {
+        return m_host &&
+               m_host->size_bytes >= offsetof(HostAbi, enumerate_item_mods_ex) +
+                   sizeof(m_host->enumerate_item_mods_ex) &&
+               m_host->enumerate_item_mods_ex;
+    }
+
     ItemMods ReadItemMods(uintptr_t entityAddr) const {
         ItemMods im{};
         if (!m_abi || !m_abi->read_item_mods_summary) return im;
@@ -2438,32 +2646,22 @@ public:
         im.IsSynthesised   = s.is_synthesised != 0;
         im.Valid           = s.valid != 0;
 
-        if (m_abi->enumerate_item_mods_by_entity) {
+        if (HasAllModValues()) {
+            m_host->enumerate_item_mods_ex(entityAddr,
+                [](const ItemModExAbi* mod, void* ud) -> int32_t {
+                    // Every host with this call fills the struct at least up to stat_keys. Copy the strings now: they
+                    // are valid during this callback only.
+                    constexpr size_t kFilled = offsetof(ItemModExAbi, stat_keys) + sizeof(ItemModExAbi::stat_keys);
+                    if (mod && mod->size_bytes >= kFilled) static_cast<ItemMods*>(ud)->Add(Mod::FromAbi(*mod));
+                    return 1;
+                }, &im);
+        } else if (m_abi->enumerate_item_mods_by_entity) {
             struct Ctx { ItemMods* out; const HostAbi* host; };
             Ctx c{ &im, m_host };
             m_abi->enumerate_item_mods_by_entity(entityAddr,
                 [](const ModAbi* mod, PsdkModKind kind, void* ud) -> int32_t {
                     auto* p = static_cast<Ctx*>(ud);
-                    Mod m = Mod::FromAbi(*mod, static_cast<ModKind>(kind), p->host);
-                    switch (kind) {
-                        case PSDK_MOD_KIND_IMPLICIT:
-                            p->out->ImplicitMods.push_back(std::move(m));
-                            break;
-                        case PSDK_MOD_KIND_EXPLICIT:
-                            p->out->ExplicitMods.push_back(std::move(m));
-                            break;
-                        case PSDK_MOD_KIND_ENCHANT:
-                            p->out->EnchantMods.push_back(std::move(m));
-                            break;
-                        case PSDK_MOD_KIND_HELLSCAPE:
-                            p->out->HellscapeMods.push_back(std::move(m));
-                            break;
-                        case PSDK_MOD_KIND_CRUCIBLE:
-                            p->out->CrucibleMods.push_back(std::move(m));
-                            break;
-                        default:
-                            break;
-                    }
+                    p->out->Add(Mod::FromAbi(*mod, static_cast<ModKind>(kind), p->host));
                     return 1;
                 },
                 &c);
@@ -2656,7 +2854,106 @@ public:
         return result;
     }
 
+    // Desktop 438+: quality, sockets and skill gems, read from the game on each call.
+
+    bool HasItemDetails() const {
+        return m_host && m_host->size_bytes >= offsetof(HostAbi, read_item_details) + sizeof(m_host->read_item_details) &&
+               m_host->read_item_details;
+    }
+
+    // The item's quality, its sockets with what stands in them, and a gem's level (see ItemDetails). `item` as in
+    // ReadItemListing: an Address read in the last second.
+    ItemDetails ReadItemDetails(uintptr_t item) const {
+        ItemDetails result;
+        if (!HasItemDetails()) return result;
+        result.Supported = true;
+        ItemDetailsAbi abi{};
+        abi.size_bytes = static_cast<uint32_t>(sizeof(ItemDetailsAbi));
+        std::vector<SocketedItem> socketed;
+        const int32_t status = m_host->read_item_details(item, &abi,
+            [](const SocketedItemAbi* s, void* ud) -> int32_t {
+                // Copy the strings now: they are valid during this callback only.
+                if (s) static_cast<std::vector<SocketedItem>*>(ud)->push_back(SocketedItem::FromAbi(*s));
+                return 1;
+            }, &socketed);
+        // The host answers 1 for a walk that a fault cut short too: fewer items than it counted are no whole answer.
+        const bool whole = status == 1 && socketed.size() == static_cast<size_t>(abi.socketed_count);
+        result.Status = whole ? 1 : (status == -2 ? -2 : -1);
+        if (!whole) return result;
+        result.HasQuality  = (abi.flags & PSDK_ITEM_HAS_QUALITY) != 0;
+        result.Quality     = result.HasQuality ? abi.quality : -1;
+        result.HasSockets  = (abi.flags & PSDK_ITEM_HAS_SOCKETS) != 0;
+        result.SocketCount = abi.socket_count;
+        result.GemLevel    = abi.gem_level;
+        result.Socketed    = std::move(socketed);
+        return result;
+    }
+
+    bool HasSkillGems() const {
+        return HasItemDetails() &&
+               m_host->size_bytes >= offsetof(HostAbi, enumerate_skill_gems) + sizeof(m_host->enumerate_skill_gems) &&
+               m_host->enumerate_skill_gems;
+    }
+
+    // The character's skill gems with their supports (see SkillGemList); not the skills that gear grants
+    // (ReadItemGrantedSkills). It reads every gem and every support: once a second at most, better from a thread of your
+    // own, and never keep an Entity.
+    SkillGemList ReadSkillGems() const {
+        SkillGemList result;
+        if (!HasSkillGems()) return result;
+        result.Supported = true;
+        std::vector<SkillGem> gems;
+        result.Status = m_host->enumerate_skill_gems(
+            [](const SkillGemAbi* g, void* ud) -> int32_t {
+                if (!g) return 1;
+                SkillGem gem;
+                gem.Entity      = g->gem_entity;
+                gem.Path        = g->path ? g->path : "";
+                gem.Name        = g->name ? g->name : "";
+                gem.Level       = g->level;
+                gem.Quality     = g->quality;
+                gem.SocketCount = g->socket_count;
+                gem.Ascendancy  = g->place == PSDK_GEM_PLACE_ASCENDANCY;
+                gem.Slot        = g->slot;
+                static_cast<std::vector<SkillGem>*>(ud)->push_back(std::move(gem));
+                return 1;
+            }, &gems);
+        if (result.Status < 0) return result;
+        for (SkillGem& gem : gems) {
+            if (gem.SocketCount == 0) continue;
+            // Depth 2: the supports, and those of a skill gem that stands among them.
+            const int status = ReadGemSockets(gem, ReadItemDetails(gem.Entity), 2);
+            if (status == 1) continue;
+            result.Status = status;   // the gem changed since it was listed
+            return result;
+        }
+        result.Gems = std::move(gems);
+        return result;
+    }
+
 private:
+    // `details`: what was just read of `gem`. Fills gem.Sockets, `depth` levels of them; 1, or the Status of the read that
+    // failed.
+    int ReadGemSockets(GemInfo& gem, const ItemDetails& details, int depth) const {
+        if (details.Status != 1) return details.Status;
+        gem.SocketCount = details.SocketCount;
+        if (depth == 0) return 1;
+        for (const SocketedItem& socketed : details.Socketed) {
+            const ItemDetails read = ReadItemDetails(socketed.Entity);
+            GemInfo inner;
+            inner.Entity  = socketed.Entity;
+            inner.Path    = socketed.Path;
+            inner.Name    = socketed.Name;
+            inner.Level   = read.GemLevel == 0 ? -1 : read.GemLevel;
+            inner.Quality = read.Quality;
+            inner.Socket  = socketed.Socket;
+            const int status = ReadGemSockets(inner, read, depth - 1);
+            if (status != 1) return status;
+            gem.Sockets.push_back(std::move(inner));
+        }
+        return 1;
+    }
+
     // The NUL-terminated text in buf (at most size - 1 bytes when no NUL is found).
     static std::string TextBeforeNul(const char* buf, size_t size) {
         size_t n = 0;
@@ -2800,6 +3097,58 @@ public:
                                                        maxDepth, visibleOnly ? 1 : 0, out.data(), maxResults);
         out.resize(found > 0 ? static_cast<size_t>(found < maxResults ? found : maxResults) : 0u);
         return out;
+    }
+
+    // Desktop 438+: the tooltip the game shows now.
+
+    // Supported == false on a host older than this call. Status: 1 a tooltip is up (Shown); 0 none is; -1
+    // unreadable (also the value on an older host); -2 the host cannot read game memory now.
+    struct GameTooltip {
+        bool        Supported = false;
+        int         Status = -1;
+        bool        Shown = false;
+        TooltipKind Kind = TooltipKind::Other;
+        uintptr_t   Element = 0;          // the UI element under the mouse, or with the controller's focus on it
+        uintptr_t   TooltipElement = 0;   // the tooltip's own element; 0 when not known
+        uintptr_t   ItemEntity = 0;       // Item: read it now (ReadItemMods, ...), never keep it
+        int         PassiveId = -1;       // Passive: PassiveSkills.dat graph id (Path of Building's node id)
+        std::string PassiveName;          // Passive: PassiveSkills.dat Id ("strength12"; "Atlas..." on the atlas tree)
+        ScreenRect  Rect;                 // the tooltip's box; ok false when not known
+        ScreenRect  ElementRect;          // the box of Element
+        bool        ControllerUi = false;
+    };
+
+    bool HasGameTooltip() const {
+        return m_host && m_host->size_bytes >= offsetof(HostAbi, get_game_tooltip) +
+                   sizeof(m_host->get_game_tooltip) && m_host->get_game_tooltip;
+    }
+
+    // The tooltip the game shows for the mouse or for the controller's focus, read from the game on each call:
+    // cheap enough for once per frame. In the first frames of a hover Rect can still be the box of the hover
+    // before, and on an element's first hover ever it is not known: check Rect.ok, take it anew in every frame
+    // and never keep it. What the tooltip belongs to is right at once.
+    GameTooltip ReadGameTooltip() const {
+        GameTooltip result;
+        if (!HasGameTooltip()) return result;
+        result.Supported = true;
+        GameTooltipAbi abi{};
+        abi.size_bytes = static_cast<uint32_t>(sizeof(abi));
+        result.Status = m_host->get_game_tooltip(&abi);
+        if (result.Status != 1) return result;
+        result.Shown          = true;
+        result.Kind           = abi.kind == PSDK_TOOLTIP_ITEM ? TooltipKind::Item
+                              : abi.kind == PSDK_TOOLTIP_PASSIVE ? TooltipKind::Passive : TooltipKind::Other;
+        result.Element        = abi.owner_element;
+        result.TooltipElement = abi.tooltip_element;
+        result.ItemEntity     = abi.item_entity;
+        result.PassiveId      = abi.passive_id;
+        abi.passive_name[sizeof(abi.passive_name) - 1] = '\0';
+        result.PassiveName    = abi.passive_name;
+        result.Rect           = { abi.x, abi.y, abi.w, abi.h, (abi.flags & PSDK_TOOLTIP_HAS_RECT) != 0 };
+        result.ElementRect    = { abi.owner_x, abi.owner_y, abi.owner_w, abi.owner_h,
+                                  (abi.flags & PSDK_TOOLTIP_HAS_OWNER_RECT) != 0 };
+        result.ControllerUi   = (abi.flags & PSDK_TOOLTIP_CONTROLLER_UI) != 0;
+        return result;
     }
 };
 
@@ -3242,7 +3591,7 @@ enum class GamepadOutputStatus : int32_t {
 struct GamepadState {
     GamepadOutputStatus Status = GamepadOutputStatus::Unsupported;
     int  Port = -1;            // XInput index (0-3); -1 for native controllers or unavailable output. Use Ready().
-    int  ControllerUi = -1;    // 1 the game shows its controller UI, 0 mouse / keyboard UI, -1 unknown
+    int  ControllerUi = -1;    // 1 the game shows its controller UI, 0 mouse / keyboard UI, -1 not in game or not known yet
     bool Requested = false;    // this plugin holds RequestOutput(true)
     bool Ready() const { return Status == GamepadOutputStatus::Ready; }
 };

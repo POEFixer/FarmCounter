@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.7
+
+- Built with the plugin SDK headers of POEFixer 438. Nothing changes in what the plugin does.
+
 ## 1.1.6
 
 - The sound after a Vaal Beacon is off when you install the plugin. To hear it, tick "Sound on beacon gain" on the plugin's Atziri tab. If you already had the plugin, your setting stays as it is.

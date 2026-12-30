@@ -330,7 +330,7 @@ typedef struct {
 // Stat values are walked via enumerate_stats.
 typedef struct {
     int32_t valid;
-    int32_t current_weapon_index;
+    int32_t current_weapon_index;   // 0-based: 0 = weapon set 1
     int32_t is_shapeshifted;
 } StatsAbi;
 
@@ -886,6 +886,92 @@ typedef struct UnveilOptionAbi {
 } UnveilOptionAbi;                 // 96 bytes
 typedef int32_t (*PsdkUnveilOptionVisitorFn)(const UnveilOptionAbi* option, void* userdata);
 
+// One mod of an item with all its values (HostAbi::enumerate_item_mods_ex). Like UnveilOptionAbi it may grow at its
+// end: the host sets size_bytes to its own sizeof, and a reader trusts a field only when it lies wholly within it.
+typedef struct ItemModExAbi {
+    uint32_t    size_bytes;        // sizeof(ItemModExAbi) as the host was built
+    int32_t     kind;              // PsdkModKind; crucible mods come as HELLSCAPE, as in enumerate_item_mods_by_entity
+    int32_t     index;             // position in that kind's list, 0-based
+    int32_t     generation_type;   // 1 prefix, 2 suffix, 3 implicit (Mods.dat GenerationType)
+    uint32_t    hash32;            // Mods.dat HASH32
+    int32_t     value_count;       // entries used in values (0-8); 0 = the mod has no value, or its values were
+                                   // not readable
+    int32_t     values[8];         // the rolled raw values in the mod's stat order
+    int32_t     stat_key_count;    // entries used in stat_keys; 0 = a mod without a stat key. It can be less than
+                                   // value_count: the host finds the keys of a mod's first four stats only
+    int32_t     reserved;          // 0
+    const char* id;                // Mods.dat Id, ASCII
+    const char* affix_name;        // the affix name in the game's language, UTF-8
+    const char* stat_keys[8];      // stat_keys[i] is the stat key of values[i], ASCII; NULL past stat_key_count
+} ItemModExAbi;                    // 144 bytes
+typedef int32_t (*PsdkItemModExVisitorFn)(const ItemModExAbi* mod, void* userdata);
+
+// ItemDetailsAbi::flags, OR-combined.
+#define PSDK_ITEM_HAS_QUALITY 0x1u   // the item states a quality of its own (0 % included)
+#define PSDK_ITEM_HAS_SOCKETS 0x2u   // the item can have sockets (socket_count may be 0)
+
+// An item's quality, sockets and gem level (HostAbi::read_item_details). Standalone struct owned by the plugin: the host
+// fills only what size_bytes covers (at least through flags), writes the number of bytes it filled back into size_bytes
+// and leaves the rest untouched; fields are only ever appended.
+typedef struct ItemDetailsAbi {
+    uint32_t size_bytes;       // sizeof(ItemDetailsAbi) as the plugin was built
+    uint32_t flags;            // PSDK_ITEM_*
+    int32_t  quality;          // percent, 0-255; -1 without PSDK_ITEM_HAS_QUALITY: not known, which is not 0 %. Amulets,
+                               // rings and belts state none, whatever their tooltip shows
+    int32_t  socket_count;     // 0-6, empty sockets included
+    int32_t  socketed_count;   // sockets with something in them; one visitor call each
+    int32_t  gem_level;        // a gem's own level (1-40), without what gear and passives add; 0 = the item is no gem;
+                               // -1 = a gem whose level the host does not trust
+} ItemDetailsAbi;              // 24 bytes
+
+// What stands in one socket of an item: a rune, a soul core or a jewel, or in a skill gem's socket a support gem or
+// another skill gem. May grow at its end behind size_bytes, as UnveilOptionAbi.
+typedef struct SocketedItemAbi {
+    uint32_t    size_bytes;    // sizeof(SocketedItemAbi) as the host was built
+    int32_t     socket;        // 0-based; an empty socket is not visited, so numbers can be missing
+    uintptr_t   entity;        // the socketed item's own entity: read_item_details and ReadItemMods take it
+    const char* path;          // its metadata path, ASCII; compare case-insensitively
+    const char* name;          // its base type in the game's language, UTF-8
+} SocketedItemAbi;             // 32 bytes
+typedef int32_t (*PsdkSocketedItemVisitorFn)(const SocketedItemAbi* item, void* userdata);
+
+// SkillGemAbi::place.
+#define PSDK_GEM_PLACE_SKILLS     0   // the skill gems the player put in
+#define PSDK_GEM_PLACE_ASCENDANCY 1   // the skills of the ascendancy
+
+// One skill gem the character has (HostAbi::enumerate_skill_gems). May grow at its end behind size_bytes, as
+// UnveilOptionAbi.
+typedef struct SkillGemAbi {
+    uint32_t    size_bytes;    // sizeof(SkillGemAbi) as the host was built
+    int32_t     place;         // PSDK_GEM_PLACE_*
+    int32_t     slot;          // its place there, 0-based; an empty slot is not visited
+    int32_t     level;         // as ItemDetailsAbi::gem_level (-1 or 1-40)
+    int32_t     quality;       // percent; -1 = not known
+    int32_t     socket_count;  // sockets for supports, empty ones included
+    uintptr_t   gem_entity;    // read_item_details names what stands in the sockets
+    const char* path;          // metadata path, ASCII; compare case-insensitively
+    const char* name;          // the gem's base type in the game's language, UTF-8, as the game stores it: a Spectre
+                               // is "Spectre: {0}"
+} SkillGemAbi;                 // 48 bytes
+typedef int32_t (*PsdkSkillGemVisitorFn)(const SkillGemAbi* gem, void* userdata);
+
+// CharacterPassiveAbi::flags, OR-combined.
+#define PSDK_PASSIVE_JEWEL_SOCKET 0x1u   // an allocated jewel socket
+#define PSDK_PASSIVE_GRANTED      0x2u   // given by an item (an anoint, a jewel), not taken with a point
+
+// One passive the character has (HostAbi::enumerate_character_passives). Like UnveilOptionAbi it may grow at its end:
+// the host sets size_bytes to its own sizeof, and a reader trusts a field only when it lies wholly within size_bytes.
+typedef struct CharacterPassiveAbi {
+    uint32_t size_bytes;           // sizeof(CharacterPassiveAbi) as the host was built
+    int32_t  id;                   // PassiveSkills.dat graph id: Path of Building's node id
+    int32_t  weapon_set;           // 0: both sets; 1-3: taken with the points of that weapon set
+    int32_t  choice_id;            // the option picked on it (an attribute, an ascendancy choice, a quest
+                                   //   reward), a graph id too; 0 = none
+    uint32_t flags;                // PSDK_PASSIVE_*
+    uint32_t reserved;             // 0
+} CharacterPassiveAbi;             // 24 bytes
+typedef int32_t (*PsdkCharacterPassiveVisitorFn)(const CharacterPassiveAbi* passive, void* userdata);
+
 // One tab of an open stash panel (HostAbi::enumerate_stash_tabs), or the control that opens the tab
 // list (its list_toggle out parameter, whose name is a static "").
 // Frozen: the toggle form is filled into a plugin-owned buffer.
@@ -1350,7 +1436,8 @@ typedef struct GamepadStatusAbi {
     int32_t  port;                 // XInput user index (0-3) while READY / NOT_IN_FRONT;
                                    //   -1 for native controllers or unavailable output. Use status for readiness.
     int32_t  controller_ui;        // 1: the game shows its controller UI, 0: its mouse /
-                                   //   keyboard UI, -1: unknown (not in game)
+                                   //   keyboard UI (the open game menu included), -1: unknown
+                                   //   (not in game, or the game is just switching its UI)
     int32_t  requested;            // 1: this plugin holds a gamepad_request_output
 } GamepadStatusAbi;
 
@@ -1368,6 +1455,48 @@ typedef struct ItemListingAbi {
     char     currency[32];         // the currency code as the note wrote it, ASCII, e.g.
                                    //   "divine"; "" without HAS_PRICE
 } ItemListingAbi;                  // 64 bytes
+
+// What the game's tooltip belongs to (GameTooltipAbi::kind).
+#define PSDK_TOOLTIP_OTHER   0     // something else (a skill's support socket, a buff, a button): owner_element only
+#define PSDK_TOOLTIP_ITEM    1     // an item: item_entity
+#define PSDK_TOOLTIP_PASSIVE 2     // a passive of the character's or of the atlas tree: passive_id, passive_name
+
+// GameTooltipAbi::flags, OR-combined.
+#define PSDK_TOOLTIP_HAS_RECT       0x1u   // x, y, w, h hold the tooltip's box
+#define PSDK_TOOLTIP_HAS_OWNER_RECT 0x2u   // owner_x .. owner_h hold the box of the element it belongs to
+#define PSDK_TOOLTIP_CONTROLLER_UI  0x4u   // the game shows its controller UI
+
+// The tooltip the game shows now (HostAbi::get_game_tooltip). Standalone struct owned by the plugin, filled as
+// ItemListingAbi is (at least through kind). Fields are only ever appended.
+typedef struct GameTooltipAbi {
+    uint32_t  size_bytes;          // sizeof(GameTooltipAbi) as the plugin was built
+    uint32_t  flags;               // PSDK_TOOLTIP_HAS_RECT, _HAS_OWNER_RECT, _CONTROLLER_UI
+    int32_t   kind;                // PSDK_TOOLTIP_OTHER, _ITEM, _PASSIVE
+    int32_t   passive_id;          // PassiveSkills.dat graph id (Path of Building's node id); -1 unless PASSIVE
+    uintptr_t owner_element;       // the UI element under the mouse, or with the controller's focus on it
+    uintptr_t tooltip_element;     // the tooltip's own UI element; 0 when not known
+    uintptr_t item_entity;         // the item's entity; 0 unless ITEM. Read it now, never keep it: the game may
+                                   //   replace the item while its tooltip stays up
+    float     x, y, w, h;          // client pixels, as compute_screen_rect
+    float     owner_x, owner_y, owner_w, owner_h;
+    char      passive_name[64];    // PassiveSkills.dat Id, ASCII ("strength12"; "Atlas..." on the atlas tree);
+                                   //   "" unless PASSIVE
+} GameTooltipAbi;                  // 136 bytes
+
+// The character whose passives enumerate_character_passives lists. Standalone struct owned by the plugin, filled as
+// ItemListingAbi is (at least through class_id). Fields are only ever appended.
+typedef struct CharacterBuildAbi {
+    uint32_t size_bytes;           // sizeof(CharacterBuildAbi) as the plugin was built
+    int32_t  class_id;             // Characters.dat IntegerId: 0 Marauder, 1 Witch, 2 Ranger, 3 Duelist, 4 Shadow,
+                                   //   5 Templar, 6 Warrior, 7 Sorceress, 8 Huntress, 9 Mercenary, 10 Monk, 11 Druid;
+                                   //   a class added later answers its own number
+    int32_t  ascendancy_id;        // Ascendancy.dat ClassNo, the ascendancy's number within the class: 0 none;
+                                   //   Sorceress 3 = Disciple of Varashta; Witch 3 = Lich, 6 = Abyssal Lich (both
+                                   //   have the Lich's passives, so only this number tells them apart)
+    int32_t  level;
+    int32_t  passive_count;        // the entries of the whole list
+    int32_t  reserved;             // 0
+} CharacterBuildAbi;               // 24 bytes
 
 // The Currency Exchange (the program's Trade -> Currency Exchange), desktop 430+. An item is the HASH32 of its base
 // type, which no game patch moves (find_exchange_item); names are English and fit lookup_price. Prices are for_item per
@@ -2002,6 +2131,49 @@ typedef struct HostAbi {
     int32_t (*start_exchange)(void* plugin_token);
     // stop_exchange: this plugin wants no run any more. A run of the user's or of trade's goes on, with its rules in it.
     int32_t (*stop_exchange)(void* plugin_token);
+
+    // Every mod of an item with all its values and stat keys (ItemModExAbi; desktop 438+), read from the game:
+    // implicit, explicit, enchant, then hellscape. item_entity as in read_item_listing. Any thread. Returns the number
+    // visited (cb may be NULL to count; cb returns 0 to stop); 0 when the item has no mods; -1 unreadable; -2 as
+    // read_item_listing. 0 or fewer mods than the item has can also mean that its lists were not readable at that
+    // moment: read again. A faulting cb ends the walk; the visits before it are counted. The first call right after
+    // read_item_mods_summary of the same item on the same thread answers from that reading.
+    int32_t (*enumerate_item_mods_ex)(uintptr_t item_entity, PsdkItemModExVisitorFn cb, void* userdata);
+
+    // read_item_details: quality, sockets and gem level of an item (desktop 438+), read from the game on each call, then
+    // one cb call per filled socket, in socket order (cb may be NULL; it returns 0 to stop). item_entity as in
+    // read_item_listing. Any thread. Returns 1 when out holds the item, never a part of it; 0 when out is NULL or its
+    // size_bytes does not cover flags; -1 unreadable (no item at the address, the game is updating it, or a value the
+    // host does not trust); -2 as read_item_listing. Use out only when it returns 1. A stopping or a faulting cb leaves
+    // the answer 1 with fewer calls than socketed_count.
+    int32_t (*read_item_details)(uintptr_t item_entity, ItemDetailsAbi* out, PsdkSocketedItemVisitorFn cb, void* userdata);
+    // enumerate_skill_gems: the character's own skill gems (desktop 438+), those of its ascendancy after them; not the
+    // skills that gear grants (enumerate_item_granted_skills) and not the default attacks. Read from the game on each
+    // call, some hundreds of small reads: ask about once a second, not every frame, and never keep an entity (the game
+    // replaces a gem's whenever the gem changes). Any thread. Returns the number visited (cb may be NULL to count; cb
+    // returns 0 to stop); 0 no gems; -1 no character in the game, or unreadable, never a partial list; -2 as
+    // read_item_listing. A faulting cb ends the walk; the visits before it are counted.
+    int32_t (*enumerate_skill_gems)(PsdkSkillGemVisitorFn cb, void* userdata);
+    // get_game_tooltip: the tooltip the game shows now, for the mouse or for the controller's focus (GameTooltipAbi, set
+    // out->size_bytes first; desktop 438+), read from the game on each call. Any thread; cheap enough for once per
+    // frame. Returns 1 with out filled; 0 no tooltip is up (not in game, too); -1 out is NULL or its size_bytes does not
+    // cover kind, a value the host does not trust, a buffer it cannot write; -2 as read_item_listing. Here 0 is the
+    // ordinary "nothing hovered". out is untouched unless the call returns 1.
+    // The owner, the kind and the item or passive are right at once. The box is not: in the first frames of a hover it can
+    // still be the tooltip's place from the hover before, and on an element's first hover ever there is none
+    // (no PSDK_TOOLTIP_HAS_RECT). Take it anew in every frame and never keep it.
+    // With a controller a whole row of the Skills window answers PSDK_TOOLTIP_OTHER although its gem's tooltip is up.
+    int32_t (*get_game_tooltip)(GameTooltipAbi* out);
+
+    // enumerate_character_passives: the passives the character has now, whether the tree is open or not (desktop 438+),
+    // by id, read from the game on each call: ask about twice a second, not every frame. Any thread. build (may be NULL;
+    // set build->size_bytes first) is filled before the first visit. Not in the list: the class's start, and the
+    // expansion passives the game allocates by itself. Returns the number visited (cb may be NULL to count; cb returns 0
+    // to stop); 0 a character without passives; -1 no character in game, a value the host does not trust (never a
+    // partial list), or a build whose size_bytes does not cover class_id or that it cannot write; -2 as
+    // read_item_listing. build is untouched when the answer is negative. A faulting cb ends the walk; the visits before
+    // it are counted.
+    int32_t (*enumerate_character_passives)(CharacterBuildAbi* build, PsdkCharacterPassiveVisitorFn cb, void* userdata);
 } HostAbi;
 
 #ifdef __cplusplus
